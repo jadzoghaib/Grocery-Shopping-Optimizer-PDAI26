@@ -9,7 +9,7 @@ import traceback
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Path, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
@@ -19,7 +19,7 @@ import uvicorn
 # NOTE: Heavy packages (Dash/Plotly, langgraph, sklearn) are imported lazily
 # so that uvicorn can bind its port before loading them (Render free-tier OOM fix).
 from core.config import CUISINE_MAP
-from core.data import load_recipe_data, load_mercadona_db
+from core.data import load_recipe_data, load_mercadona_db, load_product_details
 # core.optimizer (numpy+pulp) and core.shopping (langgraph) are imported lazily
 # inside the route handlers that need them — see _get_optimizer() / _get_shopping().
 from core.groq_client import groq_with_rotation, resolve_key, pool_status, make_groq_client
@@ -507,6 +507,15 @@ async def search_mercadona(q: str = Query(...), top_k: int = Query(10)):
         if df.empty:
             df = search_products(q, top_k=top_k, min_score=0.01)
         return {"ok": True, "products": _df_to_records(df)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/product/{product_id}")
+def get_product(product_id: str = Path(pattern=r"^\d+(\.\d+)?$")):
+    """Details for the basket's product card. Mercadona's API does not accept calls from the browser."""
+    try:
+        return {"ok": True, **load_product_details(product_id)}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

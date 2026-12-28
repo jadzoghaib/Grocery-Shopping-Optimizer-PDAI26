@@ -87,6 +87,9 @@ Two LangGraph ReAct agents analyse your shopping basket from opposite angles:
 - **Nutritionist** — evaluates macro coverage and ingredient quality
 - **Moderator LLM** — reads both arguments and produces a balanced verdict
 
+### 🏷️ Product Card
+Click an item in the basket to see its calories, macros, Nutri-Score, allergens and ingredients. Ingredients and allergens come from Mercadona. Calories come from [Open Food Facts](https://world.openfoodfacts.org) (ODbL), matched by barcode, and are only shown when it has the product.
+
 ### 🗓️ Calendar & History
 One-click `.ics` export to Google Calendar / Outlook / Apple Calendar. Full purchase history with per-order cost breakdown and spending-over-time chart (Plotly).
 

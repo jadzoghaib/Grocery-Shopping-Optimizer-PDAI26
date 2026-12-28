@@ -1,9 +1,11 @@
+import html
 import os
 import re
 import json
 import random as _random
 import time as _time
 from datetime import datetime
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -122,6 +124,27 @@ def load_mercadona_db(lang="en", wh="bcn1"):
         except Exception:
             continue
     return pd.DataFrame(columns=["id", "name", "price", "unit", "category", "url"])
+
+
+def _plain(snippet):
+    """Turn Mercadona's HTML snippets into text, without its internal codes ("x99", "gb")."""
+    text = re.sub(r"((Puede c|C)ont(iene|ener) )?<strong>\w{1,3}</strong>\.?\s*", "", snippet or "")
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).replace("Ingredientes:", "", 1).strip()
+
+
+@lru_cache(maxsize=2000)
+def load_product_details(product_id):
+    """Barcode, ingredients and allergens of one Mercadona product. Text is in Spanish."""
+    r = requests.get(f"https://tienda.mercadona.es/api/products/{product_id}/",
+                     params={"lang": "en", "wh": "bcn1"}, headers=_MERC_HEADS, timeout=10)
+    r.raise_for_status()
+    product = r.json()
+    info = product.get("nutrition_information") or {}
+    return {
+        "ean":         product.get("ean") or "",
+        "ingredients": _plain(info.get("ingredients")),
+        "allergens":   _plain(info.get("allergens")),
+    }
 
 
 @cache_data

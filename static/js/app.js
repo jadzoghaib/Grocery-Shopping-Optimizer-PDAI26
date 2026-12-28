@@ -1613,6 +1613,79 @@ function _initBasketDragDrop() {
   });
 }
 
+// ── Product card ─────────────────────────────────────────────────────────────
+// Ingredients and allergens come from Mercadona, calories from Open Food Facts (by barcode).
+const _safe = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+async function _openFoodFacts(ean) {
+  // Barcodes starting with 2 are in-store codes. Other shops reuse them, so a match could be another food.
+  if (!ean || ean.startsWith('2')) return null;
+  const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${ean}.json?fields=nutriments,nutriscore_grade,nova_group`);
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`Open Food Facts ${r.status}`);
+  return (await r.json()).product || null;
+}
+
+function _nutritionHtml(food) {
+  const n = food?.nutriments || {};
+  if (n['energy-kcal_100g'] == null) return '<p>No calorie data for this product.</p>';
+  const tile = (label, key, unit) => `
+    <div class="meal-modal-macro"><span class="macro-lbl">${label}</span><span class="macro-num">${
+      n[key] == null ? 'n/a' : `${Math.round(n[key] * 10) / 10}<small style="font-size:.65rem;font-weight:500"> ${unit}</small>`}</span></div>`;
+  const scores = [
+    /^[a-e]$/.test(food.nutriscore_grade) && `Nutri-Score ${food.nutriscore_grade.toUpperCase()} (A is best, E is worst)`,
+    food.nova_group && `Processing level ${+food.nova_group} of 4 (NOVA)`,
+  ].filter(Boolean);
+  return `
+    <div>
+      <div class="meal-modal-section-title">Per 100 g or 100 ml</div>
+      <div class="meal-modal-macros">
+        ${tile('🔥 Calories', 'energy-kcal_100g', 'kcal')}${tile('💪 Protein', 'proteins_100g', 'g')}${tile('🌾 Carbs', 'carbohydrates_100g', 'g')}${tile('🫒 Fat', 'fat_100g', 'g')}
+      </div>
+    </div>
+    <div class="meal-modal-meta">${scores.map(s => `<span>${s}</span>`).join('')}
+      <span>Source: <a href="https://world.openfoodfacts.org" target="_blank" rel="noopener">Open Food Facts</a> (ODbL)</span></div>`;
+}
+
+async function openProductCard(idx) {
+  const item = S.basket[idx];
+  if (!item) return;
+  closeMealModal();
+  const overlay = document.createElement('div');
+  overlay.className = 'meal-modal-overlay';
+  overlay.id = 'meal-modal-overlay';
+  overlay.onclick = e => { if (e.target === overlay) closeMealModal(); };
+  const draw = body => {
+    overlay.innerHTML = `
+      <div class="meal-modal">
+        <div class="meal-modal-header">
+          <div>
+            <div class="meal-modal-slot">&euro;${(item.price || 0).toFixed(2)} · ${_safe(item.qty)}</div>
+            <h2>${_safe(item.name)}</h2>
+          </div>
+          <button class="meal-modal-close" onclick="closeMealModal()" title="Close">✕</button>
+        </div>
+        <div class="meal-modal-body">${body}</div>
+      </div>`;
+  };
+  draw('<p>Loading…</p>');
+  document.body.appendChild(overlay);
+  document.addEventListener('keydown', _mealModalKeyHandler);
+
+  const id = (item.url || '').match(/\/product\/([\d.]+)/)?.[1];
+  if (!id) return draw('<p>This item is not linked to a Mercadona product.</p>');
+  const link = `<a class="meal-modal-link" href="${_safe(item.url)}" target="_blank" rel="noopener"><i class="fa-solid fa-arrow-up-right-from-square"></i> Open on Mercadona</a>`;
+  const product = await api.get(`/api/product/${id}`).catch(() => ({}));
+  if (!product.ok) return draw(`<p>Mercadona has no details for this product right now.</p>${link}`);
+  const nutrition = await _openFoodFacts(product.ean).then(_nutritionHtml)
+    .catch(() => '<p>Could not load the calories. Please try again in a minute.</p>');
+  const section = (title, text) => `<div><div class="meal-modal-section-title">${title}</div><div class="meal-modal-instructions">${_safe(text)}</div></div>`;
+  draw(nutrition
+    + section('Allergens', product.allergens || 'Mercadona does not list them here. Check the label.')
+    + (product.ingredients ? section('Ingredients', product.ingredients) : '')
+    + link);
+}
+
 // ── Basket ───────────────────────────────────────────────────────────────────
 function renderBasket(el) {
   const total = S.basket.reduce((s, i) => s + (i.price * (i.count || 1)), 0);
@@ -1638,7 +1711,7 @@ function renderBasket(el) {
               <span class="drag-h"><i class="fa-solid fa-grip-vertical"></i></span>
               <div class="bitem-img">${item.name ? item.name[0].toUpperCase() : '?'}</div>
               <div class="bitem-info">
-                <div class="bitem-name">${item.url ? `<a href="${item.url}" target="_blank" style="color:inherit;text-decoration:none">${item.name}</a>` : item.name}</div>
+                <div class="bitem-name"><a href="${item.url || '#'}" onclick="openProductCard(${i});return false" style="color:inherit;text-decoration:none">${item.name}</a></div>
                 <div class="bitem-sub">${item.qty || ''}</div>
               </div>
               <div class="qty-ctrl">
