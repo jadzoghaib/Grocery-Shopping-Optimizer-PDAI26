@@ -1,8 +1,32 @@
 import random
+import re
 
 import numpy as np
 import pandas as pd
 import pulp
+
+
+def _keyword_pattern(keywords):
+    """Match whole words and their simple endings, so "gin" does not match "beginner"."""
+    return r"\b(?:" + "|".join(re.escape(k) for k in keywords) + r")(?:s|es|ed)?\b"
+
+
+def _dislike_terms(dislikes):
+    """Split the dislikes box into search terms, in singular and plural: "eggs, " → {"eggs", "egg"}."""
+    terms = set()
+    for t in (d.strip().lower() for d in (dislikes or "").split(",")):
+        if not t:
+            continue
+        terms.add(t)
+        if t.endswith("ies"):
+            terms |= {t[:-1], t[:-3] + "y"}
+        elif t.endswith(("oes", "shes", "ches", "xes")):
+            terms.add(t[:-2])
+        elif t.endswith("s") and not t.endswith("ss"):
+            terms.add(t[:-1])
+        elif t.endswith("y"):
+            terms.add(t[:-1] + "ies")
+    return terms
 
 
 def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target_fat,
@@ -11,47 +35,25 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
                        rating_adjustments=None):
 
     # --- Filter by dislikes ---
-    if dislikes:
-        dislike_list = [d.strip().lower() for d in dislikes.split(',')]
-        mask = df['ingredients'].apply(lambda x: not any(d in x.lower() for d in dislike_list))
-        filtered_df = df[mask].copy()
-    else:
-        filtered_df = df.copy()
+    # Matches inside words on purpose: "nut" also removes peanuts and walnuts.
+    terms = _dislike_terms(dislikes)
+    filtered_df = df.copy()
+    if terms:
+        text = (df['name'].fillna('') + ' ' + df['ingredients'].fillna('')).str.lower()
+        filtered_df = df[~text.str.contains('|'.join(re.escape(t) for t in terms))].copy()
 
     filtered_df = filtered_df[filtered_df['prep_time'] <= max_time]
 
     # --- Filter by cuisine ---
+    in_cuisine = pd.Series(True, index=filtered_df.index)
     if cuisine_prefs:
-        is_healthy_selected = "Healthy" in cuisine_prefs
-        is_junk_selected = "Junk Food" in cuisine_prefs
+        # The keywords mostly say "European", so the recipe name and category are searched too.
+        aliases = [a for c in cuisine_prefs for a in (cuisine_map or {}).get(c, [c.lower()])]
+        text = sum((filtered_df[c].fillna('').astype(str) + ' ' for c in ('Keywords', 'name', 'RecipeCategory')
+                    if c in filtered_df.columns), pd.Series('', index=filtered_df.index))
+        in_cuisine = text.str.contains(_keyword_pattern(aliases), case=False, regex=True)
 
-        junk_indicators = ["dessert", "cookie", "cake", "brownie", "cupcake", "pie", "tart",
-                           "pudding", "ice cream", "chocolate", "sweet", "candy"]
-
-        if not is_junk_selected:
-            def is_not_junk(row):
-                text = (str(row.get('Keywords', '')) + " " + str(row.get('name', ''))).lower()
-                return not any(j in text for j in junk_indicators)
-            filtered_df = filtered_df[filtered_df.apply(is_not_junk, axis=1)]
-
-        if cuisine_prefs:
-            def match_cuisine(keywords_str):
-                if not isinstance(keywords_str, str):
-                    return False
-                k_lower = keywords_str.lower()
-                for selected in cuisine_prefs:
-                    if cuisine_map and selected in cuisine_map:
-                        if any(alias in k_lower for alias in cuisine_map[selected]):
-                            return True
-                    elif selected.lower() in k_lower:
-                        return True
-                return False
-
-            if 'Keywords' not in filtered_df.columns:
-                filtered_df['Keywords'] = filtered_df.get('keywords', "")
-            filtered_df = filtered_df[filtered_df['Keywords'].apply(match_cuisine)]
-
-    if len(filtered_df) < len(selected_slots):
+    if in_cuisine.sum() < len(selected_slots):
         return None, "Not enough recipes match your criteria (Time/Cuisine). Try relaxing constraints."
 
     # --- Ensure required columns exist ---
@@ -65,11 +67,19 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
     names = filtered_df['name'].fillna("").astype(str)
 
     def check_keywords(series, keywords):
-        return series.apply(lambda x: any(k in x.lower() for k in keywords))
+        return series.str.contains(_keyword_pattern(keywords), case=False, regex=True)
+
+    # ── Junk food: kept out of every slot except Dessert, unless it was asked for ──
+    if cuisine_prefs and "Junk Food" not in cuisine_prefs:
+        junk_kws = ["dessert", "cookie", "cake", "brownie", "cupcake", "pie", "tart",
+                    "pudding", "ice cream", "chocolate", "sweets", "candy"]
+        is_junk = check_keywords(keys, junk_kws) | check_keywords(names, junk_kws)
+    else:
+        is_junk = pd.Series(False, index=filtered_df.index)
 
     # ── Breakfast mask ────────────────────────────────────────────────────────
     breakfast_kws = [
-        'breakfast', 'brunch', 'oatmeal', 'pancake', 'waffle', 'toast', 'omelet',
+        'breakfast', 'brunch', 'oatmeal', 'pancake', 'waffle', 'toast', 'omelet', 'omelette',
         'egg', 'cereal', 'granola', 'yogurt', 'frittata', 'quiche', 'bagel',
         'muffin', 'scone', 'crepe', 'hash brown', 'porridge', 'biscuit and gravy',
     ]
@@ -101,7 +111,7 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
     dessert_kws = [
         'dessert', 'cake', 'cookie', 'pie', 'brownie', 'pudding', 'ice cream',
         'chocolate', 'cheesecake', 'cupcake', 'tart', 'mousse', 'fudge',
-        'sorbet', 'gelato', 'tiramisu', 'pastry', 'sweet', 'candy', 'biscotti',
+        'sorbet', 'gelato', 'tiramisu', 'pastry', 'sweets', 'candy', 'biscotti',
         'cobbler', 'crumble', 'parfait', 'panna cotta',
     ]
     is_dessert = (
@@ -120,7 +130,9 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
     ]
     alc_indicators = [
         'alcoholic', 'cocktail', 'wine', 'beer', 'liqueur', 'ale', 'lager',
-        'vodka', 'rum', 'gin', 'whiskey', 'tequila', 'brandy', 'mead', 'stout',
+        'vodka', 'rum', 'gin', 'whiskey', 'whisky', 'bourbon', 'tequila', 'brandy', 'cognac',
+        'mead', 'stout', 'champagne', 'schnapps', 'amaretto', 'kahlua', 'baileys',
+        'margarita', 'martini', 'daiquiri', 'sangria', 'mimosa', 'mojito',
     ]
     # Exclude anything that is clearly food (meat, sauce, marinade, baked goods etc.)
     food_exclusion_kws = [
@@ -136,6 +148,7 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
     ) & ~cats.isin(['Alcoholic Beverages']) \
       & ~check_keywords(keys, alc_indicators) \
       & ~check_keywords(names, alc_indicators) \
+      & ~check_keywords(filtered_df['ingredients'].fillna(''), alc_indicators) \
       & ~check_keywords(names, food_exclusion_kws)
 
     # ── Main meal mask ────────────────────────────────────────────────────────
@@ -183,15 +196,22 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
     for s_idx, slot in enumerate(selected_slots):
         sl = slot.lower()
         if 'breakfast' in sl:
-            valid_map[s_idx] = [i for i in valid_indices if is_breakfast[i]]
+            valid_map[s_idx] = [i for i in valid_indices if is_breakfast[i] and not is_junk[i]]
         elif 'snack' in sl:
-            valid_map[s_idx] = [i for i in valid_indices if is_snack[i]]
+            valid_map[s_idx] = [i for i in valid_indices if is_snack[i] and not is_junk[i]]
         elif 'dessert' in sl:
             valid_map[s_idx] = [i for i in valid_indices if is_dessert[i]]
         elif 'beverage' in sl:
-            valid_map[s_idx] = [i for i in valid_indices if is_bev_na[i]]
+            valid_map[s_idx] = [i for i in valid_indices if is_bev_na[i] and not is_junk[i]]
         else:
-            valid_map[s_idx] = [i for i in valid_indices if is_main[i]]
+            valid_map[s_idx] = [i for i in valid_indices if is_main[i] and not is_junk[i]]
+
+    # Keep to the chosen cuisines. Few recipes combine a cuisine with a dessert or a drink,
+    # so those two slots may use any cuisine when there is not enough choice.
+    for s_idx, slot in enumerate(selected_slots):
+        in_slot = [i for i in valid_map[s_idx] if in_cuisine[i]]
+        if len(in_slot) >= 20 or not any(k in slot.lower() for k in ('dessert', 'beverage')):
+            valid_map[s_idx] = in_slot
 
     # Variability mapping
     is_low_var = "Low" in variability
@@ -211,12 +231,15 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
 
     solved_plans = {}
 
-    for day in days_to_solve:
+    used = set()   # recipes of earlier days, so that a plan does not repeat itself
+
+    def _solve_day(day, avoid):
+        """Pick one recipe per slot. Returns (row indices or None, error message)."""
         limit = 500 if is_low_var else 300
 
         slot_indices_map = {}
         for s_idx in range(len(selected_slots)):
-            cands = valid_map[s_idx]
+            cands = [i for i in valid_map[s_idx] if i not in avoid]
             if not cands:
                 return None, f"No suitable recipes found for '{selected_slots[s_idx]}'."
             if len(cands) > limit:
@@ -260,7 +283,6 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
                 slot_cal_exprs[s_idx].append(v * cal)
 
         # Retry with progressively relaxed tolerances if infeasible
-        best_plan = None
         for tol_cal, tol_prot, tol_macro, use_order in [
             (0.15, 0.15, 0.20, True),   # pass 1: normal
             (0.25, 0.25, 0.30, False),  # pass 2: relaxed, drop calorie ordering
@@ -268,7 +290,8 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
         ]:
             p = pulp.LpProblem(f"Meal_Day_{day}_tol{int(tol_cal*100)}", pulp.LpMaximize)
 
-            p += pulp.lpSum(total_cost) <= max_budget
+            if max_budget:
+                p += pulp.lpSum(total_cost) <= max_budget
 
             c_sum = pulp.lpSum(total_cals)
             p += c_sum >= target_calories * (1 - tol_cal)
@@ -300,6 +323,12 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
             for s_idx in range(len(selected_slots)):
                 p += pulp.lpSum(vars_for_slot[s_idx]) == 1
 
+            # The same recipe can fit two slots (lunch and dinner). Use it once.
+            for r_idx in {r for _, r in lp_vars}:
+                same = [lp_vars[k] for k in ((s, r_idx) for s in range(len(selected_slots))) if k in lp_vars]
+                if len(same) > 1:
+                    p += pulp.lpSum(same) <= 1
+
             p += pulp.lpSum(obj_rating)
             p.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=5))
 
@@ -312,15 +341,22 @@ def optimize_meal_plan(df, target_calories, target_protein, target_carbs, target
                             plan.append(r_idx)
                             break
                 if len(plan) == len(selected_slots):
-                    best_plan = plan
-                    solved_plans[day] = plan
-                    break
+                    return plan, ""
 
-        if best_plan is None:
-            return None, f"Could not find a meal combination for Day {day+1} within Budget/Constraints."
+        return None, f"Could not find a meal combination for Day {day+1} within Budget/Constraints."
 
-        if solved_plans.get(day) is None:
-            return None, f"Could not find a meal combination for Day {day+1} within Budget/Constraints."
+    plan = None
+    for day in days_to_solve:
+        # Too few recipes left for a new day: repeat old ones, but not those of the day before
+        for avoid in (used, set(plan or []), set()):
+            next_plan, error = _solve_day(day, avoid)
+            if next_plan:
+                break
+        plan = next_plan
+        if plan is None:
+            return None, error
+        solved_plans[day] = plan
+        used.update(plan)
 
     # Assemble full plan
     weekly_plan = []

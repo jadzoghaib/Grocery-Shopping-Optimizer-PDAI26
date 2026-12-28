@@ -17,6 +17,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 
 import dash
+from urllib.parse import parse_qs
+
 from dash import dcc, html, Input, Output, callback
 
 from dashboards import cache
@@ -103,8 +105,8 @@ def _fig(fig) -> dcc.Graph:
 
 # ── Page layouts ───────────────────────────────────────────────────────────────
 
-def _layout_overview() -> html.Div:
-    data = cache.fetch("meal_plan")
+def _layout_overview(visitor: str) -> html.Div:
+    data = cache.fetch("meal_plan", visitor)
     if not data:
         return _empty("No meal plan generated yet.\nGenerate one from the Meal Planner page.", "🍽️")
 
@@ -151,8 +153,8 @@ def _layout_overview() -> html.Div:
     return html.Div(charts)
 
 
-def _layout_meal_plan() -> html.Div:
-    data = cache.fetch("meal_plan")
+def _layout_meal_plan(visitor: str) -> html.Div:
+    data = cache.fetch("meal_plan", visitor)
     if not data:
         return _empty("Generate a meal plan first to see analytics.", "📅")
 
@@ -206,8 +208,8 @@ def _layout_meal_plan() -> html.Div:
     return html.Div(charts) if charts else _empty("Meal plan data incomplete.")
 
 
-def _layout_shopping() -> html.Div:
-    data = cache.fetch("shopping")
+def _layout_shopping(visitor: str) -> html.Div:
+    data = cache.fetch("shopping", visitor)
     if not data:
         return _empty("Generate a shopping list first to see analytics.", "🛒")
 
@@ -287,8 +289,8 @@ def _layout_shopping() -> html.Div:
     return html.Div(charts) if charts else _empty("Shopping data incomplete.")
 
 
-def _layout_history() -> html.Div:
-    data = cache.fetch("history")
+def _layout_history(visitor: str) -> html.Div:
+    data = cache.fetch("history", visitor)
     if not data:
         return _empty("No purchase history yet. Complete a shopping order first.", "📦")
 
@@ -342,9 +344,11 @@ def _layout_history() -> html.Div:
 @callback(
     Output("page-content", "children"),
     Input("url", "pathname"),
+    Input("url", "search"),
     Input("interval", "n_intervals"),
 )
-def render_page(pathname: str, _n):
+def render_page(pathname: str, search: str, _n):
+    visitor = parse_qs((search or "").lstrip("?")).get("v", [""])[0]
     p = (pathname or "/").rstrip("/") or "/"
     # Strip any /dash prefix — dcc.Location may report the full browser path.
     if p.startswith("/dash"):
@@ -352,20 +356,20 @@ def render_page(pathname: str, _n):
     # Also handle bare path without prefix
     print(f"[Dash] render_page: raw={pathname!r}  normalised={p!r}")
     if p in ("/overview", "/", ""):
-        return _layout_overview()
+        return _layout_overview(visitor)
     if p in ("/meal-plan", "/meal_plan"):
-        return _layout_meal_plan()
+        return _layout_meal_plan(visitor)
     if p == "/shopping":
-        return _layout_shopping()
+        return _layout_shopping(visitor)
     if p == "/history":
-        return _layout_history()
+        return _layout_history(visitor)
     # Fallback: try partial match
     if "shopping" in p:
-        return _layout_shopping()
+        return _layout_shopping(visitor)
     if "meal" in p:
-        return _layout_meal_plan()
+        return _layout_meal_plan(visitor)
     if "history" in p:
-        return _layout_history()
+        return _layout_history(visitor)
     if "overview" in p:
-        return _layout_overview()
+        return _layout_overview(visitor)
     return _empty(f"Unknown page: {pathname!r} → {p!r}")

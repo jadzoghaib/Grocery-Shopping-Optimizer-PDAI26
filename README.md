@@ -20,7 +20,12 @@ pip install -r requirements.txt
 python server.py
 ```
 
-Open **http://localhost:8000**. Add your Groq key in the **Settings** panel (gear icon) or set `GROQ_API_KEY` in your environment.
+Open **http://localhost:8000**. Add your Groq key in the **Settings** panel (gear icon) or set `GROQ_API_KEY` in your environment. A key set on the server is used by the server only and is never sent to the browser.
+
+```bash
+pip install pytest && pytest tests   # no key or network needed
+python -m core.data                  # refresh the Mercadona prices and pack sizes (a few minutes)
+```
 
 ---
 
@@ -86,6 +91,9 @@ Two LangGraph ReAct agents analyse your shopping basket from opposite angles:
 - **Budget Optimizer** — minimises cost, flags overpriced items
 - **Nutritionist** — evaluates macro coverage and ingredient quality
 - **Moderator LLM** — reads both arguments and produces a balanced verdict
+
+### 🏷️ Product Card
+Click an item in the basket to see its calories, macros, Nutri-Score, allergens and ingredients. Ingredients and allergens come from Mercadona. Calories come from [Open Food Facts](https://world.openfoodfacts.org) (ODbL), matched by barcode, and are only shown when it has the product.
 
 ### 🗓️ Calendar & History
 One-click `.ics` export to Google Calendar / Outlook / Apple Calendar. Full purchase history with per-order cost breakdown and spending-over-time chart (Plotly).

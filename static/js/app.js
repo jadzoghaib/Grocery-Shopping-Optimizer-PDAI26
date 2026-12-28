@@ -32,20 +32,39 @@ async function _safeJson(r) {
   try { return JSON.parse(text); }
   catch { throw new Error('Bad response from server — please try again'); }
 }
+// Random id of this browser. The server uses it to keep plans and recipes of visitors apart.
+const VISITOR = localStorage.getItem('visitor')
+  || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+localStorage.setItem('visitor', VISITOR);
+
 const api = {
-  async post(url, body) {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    return _safeJson(r);
+  async send(method, url, body) {
+    const headers = { 'X-Visitor': VISITOR };
+    if (body) headers['Content-Type'] = 'application/json';
+    return _safeJson(await fetch(url, { method, headers, body: body && JSON.stringify(body) }));
   },
-  async get(url) { return _safeJson(await fetch(url)); },
+  post(url, body) { return api.send('POST', url, body); },
+  get(url) { return api.send('GET', url); },
 };
+
+// ── Safe output ──────────────────────────────────────────────────────────────
+// Recipes, product names, news and AI replies come from outside. Everything that
+// goes into innerHTML passes through _safe, and every link through _url.
+const _safe = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const _url  = u => /^https?:\/\//i.test(u || '') ? _safe(u) : '#';
+// Markdown links [text](url) in a coach reply
+const _linkify = s => _safe(s).replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+  '<a href="$2" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">$1</a>');
+
+// AI features work with the visitor's own key or with the server's keys
+const _hasAi = () => !!S.settings.groqKey || S._serverKeysTotal > 0;
 
 // ── Toast ────────────────────────────────────────────────────────────────────
 function toast(msg, type = 'info') {
   const el = document.createElement('div');
   el.className = `toast ${type}`;
   const icons = { success: 'fa-circle-check', error: 'fa-circle-xmark', info: 'fa-circle-info' };
-  el.innerHTML = `<i class="fa-solid ${icons[type] || icons.info}"></i> ${msg}`;
+  el.innerHTML = `<i class="fa-solid ${icons[type] || icons.info}"></i> ${_safe(msg)}`;
   document.getElementById('toast-container').appendChild(el);
   setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateX(100%)'; setTimeout(() => el.remove(), 300); }, 3500);
 }
@@ -204,8 +223,8 @@ function renderDashboard(el) {
             ${todayMeals.map(m=>`
               <div class="meal-thumb" onclick="location.hash='#/planner'" style="cursor:pointer">
                 <div class="meal-thumb-img">${slotEmojis[m.Meal]||'🍽️'}</div>
-                <div class="meal-thumb-slot">${m.Meal||''}</div>
-                <div class="meal-thumb-name">${m.name||'Recipe'}</div>
+                <div class="meal-thumb-slot">${_safe(m.Meal||'')}</div>
+                <div class="meal-thumb-name">${_safe(m.name||'Recipe')}</div>
                 <div class="meal-thumb-cal">${Math.round(m.calories||0)} kcal</div>
               </div>`).join('')}
             <div class="meal-thumb" style="align-items:center;justify-content:center;display:flex;flex-direction:column;gap:6px;opacity:.5;cursor:pointer;min-width:100px" onclick="location.hash='#/planner'">
@@ -238,10 +257,10 @@ function renderDashboard(el) {
                 const dayMeals = plan.filter(m=>m.Day===day);
                 const dayKcal = Math.round(dayMeals.reduce((s,m)=>s+(+m.calories||0),0));
                 return `<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;background:var(--g50)">
-                  <div style="font-size:.7rem;font-weight:800;color:var(--text3);width:72px;flex-shrink:0;text-transform:uppercase;letter-spacing:.4px">${day}</div>
+                  <div style="font-size:.7rem;font-weight:800;color:var(--text3);width:72px;flex-shrink:0;text-transform:uppercase;letter-spacing:.4px">${_safe(day)}</div>
                   <div style="display:flex;gap:5px;flex:1;flex-wrap:wrap">
                     ${dayMeals.map(m=>`
-                      <span style="font-size:.65rem;font-weight:600;padding:2px 7px;border-radius:99px;background:${slotCols[m.Meal]||'#ccc'}22;color:${slotCols[m.Meal]||'#888'};border:1px solid ${slotCols[m.Meal]||'#ccc'}44">${m.Meal}</span>
+                      <span style="font-size:.65rem;font-weight:600;padding:2px 7px;border-radius:99px;background:${slotCols[m.Meal]||'#ccc'}22;color:${slotCols[m.Meal]||'#888'};border:1px solid ${slotCols[m.Meal]||'#ccc'}44">${_safe(m.Meal)}</span>
                     `).join('')}
                   </div>
                   <div style="font-size:.7rem;font-weight:700;color:var(--text2);flex-shrink:0">${dayKcal} kcal</div>
@@ -274,7 +293,7 @@ function renderDashboard(el) {
             ? previewItems.map((item,i)=>`
               <div class="basket-row">
                 <div class="basket-row-dot">${basketEmojis[i%basketEmojis.length]}</div>
-                <div class="basket-row-name">${item.name||''}</div>
+                <div class="basket-row-name">${_safe(item.name||'')}</div>
                 <div class="basket-row-price">€${((item.price||0)*(item.count||1)).toFixed(2)}</div>
               </div>`).join('')
             : `<div class="basket-row"><div class="basket-row-name" style="color:var(--text3);font-size:.75rem;padding:4px 0">No items yet — add from shopping list</div></div>`}
@@ -474,9 +493,9 @@ function renderPlannerConfig(el) {
           <h4><i class="fa-solid fa-clock"></i> Meal Slots</h4>
           <div class="slot-grid" id="slot-chips">
             ${slotDefs.map(s=>`
-              <div class="slot-card ${s.on?'on':''}" style="color:${s.col};border-color:${s.on?s.col:'var(--border)'}" data-slot="${s.name}">
+              <div class="slot-card ${s.on?'on':''}" style="color:${s.col};border-color:${s.on?s.col:'var(--border)'}" data-slot="${_safe(s.name)}">
                 <div class="slot-dot" style="background:${s.bg}">${s.emoji}</div>
-                <div><div class="slot-card-name">${s.name}</div></div>
+                <div><div class="slot-card-name">${_safe(s.name)}</div></div>
               </div>`).join('')}
           </div>
         </div>
@@ -652,7 +671,7 @@ function renderPlannerReview(el) {
 
     <div style="margin-bottom:20px">
       <h3 style="font-size:.9rem;font-weight:600;margin-bottom:8px"><i class="fa-solid fa-chart-bar"></i> Nutrition Analytics</h3>
-      <iframe id="dash-meal-plan" src="/dash/meal-plan?t=${Date.now()}" style="width:100%;height:560px;border:none;border-radius:6px" loading="lazy"></iframe>
+      <iframe id="dash-meal-plan" src="/dash/meal-plan?v=${VISITOR}&t=${Date.now()}" style="width:100%;height:560px;border:none;border-radius:6px" loading="lazy"></iframe>
     </div>
 
     <div id="meal-plan-days">
@@ -661,23 +680,23 @@ function renderPlannerReview(el) {
         return days.map(day => {
           const meals = S.mealPlan.filter(m => m.Day === day);
           return `<div class="meal-day-group">
-            <h4>${day}</h4>
+            <h4>${_safe(day)}</h4>
             ${meals.map(m => {
               const idx = S.mealPlan.indexOf(m);
               return `
-              <div class="meal-card" data-slot="${m.Meal || ''}" data-idx="${idx}" id="meal-card-${idx}" onclick="openMealModal(${idx})" title="Click for full recipe details">
+              <div class="meal-card" data-slot="${_safe(m.Meal || '')}" data-idx="${idx}" id="meal-card-${idx}" onclick="openMealModal(${idx})" title="Click for full recipe details">
                 <div class="meal-card-header">
-                  <div class="meal-slot">${m.Meal || ''}</div>
+                  <div class="meal-slot">${_safe(m.Meal || '')}</div>
                   <div class="meal-actions" style="display:flex;flex-direction:column;align-items:center;gap:2px">
                     <span id="rating-badge-${idx}" style="font-size:.65rem;font-weight:700;color:var(--primary);min-height:14px;text-align:center"></span>
                     <div style="display:flex;gap:4px">
-                      <button class="btn-icon" title="Rate up (+0.25)" onclick="event.stopPropagation();rateRecipe('${esc(m.name)}', 0.25, ${idx})"><i class="fa-solid fa-thumbs-up"></i></button>
-                      <button class="btn-icon" title="Rate down (−0.25)" onclick="event.stopPropagation();rateRecipe('${esc(m.name)}', -0.25, ${idx})"><i class="fa-solid fa-thumbs-down"></i></button>
+                      <button class="btn-icon" title="Rate up (+0.25)" onclick="event.stopPropagation();rateRecipe(S.mealPlan[${idx}].name, 0.25, ${idx})"><i class="fa-solid fa-thumbs-up"></i></button>
+                      <button class="btn-icon" title="Rate down (−0.25)" onclick="event.stopPropagation();rateRecipe(S.mealPlan[${idx}].name, -0.25, ${idx})"><i class="fa-solid fa-thumbs-down"></i></button>
                       <button class="btn-icon swap-btn" title="Swap meal" onclick="event.stopPropagation();toggleSwapPanel(${idx})"><i class="fa-solid fa-right-left"></i></button>
                     </div>
                   </div>
                 </div>
-                <div class="meal-name">${m.name || 'Unknown'}</div>
+                <div class="meal-name">${_safe(m.name || 'Unknown')}</div>
                 <div class="meal-macros">
                   <div class="macro-item">
                     <span class="macro-label"><i class="fa-solid fa-fire"></i> Calories</span>
@@ -722,8 +741,6 @@ function renderPlannerReview(el) {
   loadRatingAdjustments();
 }
 
-function esc(s) { return (s || '').replace(/'/g, "\\'").replace(/"/g, '&quot;'); }
-
 // ── Meal detail modal ─────────────────────────────────────────────────────────
 function openMealModal(idx) {
   const m = (S.mealPlan || [])[idx];
@@ -762,8 +779,8 @@ function openMealModal(idx) {
     <div class="meal-modal" onclick="event.stopPropagation()">
       <div class="meal-modal-header">
         <div>
-          <div class="meal-modal-slot">${m.Meal || ''} · ${m.Day || ''}</div>
-          <h2>${m.name || 'Recipe'}</h2>
+          <div class="meal-modal-slot">${_safe(m.Meal || '')} · ${_safe(m.Day || '')}</div>
+          <h2>${_safe(m.name || 'Recipe')}</h2>
         </div>
         <button class="meal-modal-close" onclick="closeMealModal()" title="Close">✕</button>
       </div>
@@ -781,10 +798,11 @@ function openMealModal(idx) {
 
         <!-- Meta -->
         <div class="meal-modal-meta">
-          ${m.prep_time ? `<span><i class="fa-solid fa-clock"></i> ${m.prep_time} min</span>` : ''}
+          ${m.prep_time ? `<span><i class="fa-solid fa-clock"></i> ${_safe(m.prep_time)} min</span>` : ''}
+          ${+m.RecipeServings ? `<span title="The ingredient amounts are for the whole recipe, the nutrition is per serving"><i class="fa-solid fa-users"></i> Makes ${+m.RecipeServings} serving${+m.RecipeServings !== 1 ? 's' : ''}</span>` : ''}
           ${rating > 0 ? `<span><i class="fa-solid fa-star" style="color:#f59e0b"></i> ${rating.toFixed(1)} ${stars}${adjLabel}</span>` : ''}
-          ${m.cost ? `<span><i class="fa-solid fa-euro-sign"></i> €${parseFloat(m.cost).toFixed(2)}</span>` : ''}
-          ${m.RecipeCategory || m.category ? `<span><i class="fa-solid fa-tag"></i> ${m.RecipeCategory || m.category}</span>` : ''}
+          ${m.cost ? `<span title="Estimated cost per serving"><i class="fa-solid fa-euro-sign"></i> €${parseFloat(m.cost).toFixed(2)}</span>` : ''}
+          ${m.RecipeCategory || m.category ? `<span><i class="fa-solid fa-tag"></i> ${_safe(m.RecipeCategory || m.category)}</span>` : ''}
         </div>
 
         <!-- Ingredients -->
@@ -792,7 +810,7 @@ function openMealModal(idx) {
         <div>
           <div class="meal-modal-section-title"><i class="fa-solid fa-list-ul"></i> Ingredients</div>
           <div class="meal-modal-ingredients">
-            ${ingList.map(ing => `<span class="meal-modal-ingredient-tag">${ing}</span>`).join('')}
+            ${ingList.map(ing => `<span class="meal-modal-ingredient-tag">${_safe(ing)}</span>`).join('')}
           </div>
         </div>` : ''}
 
@@ -812,7 +830,7 @@ function openMealModal(idx) {
           </div>
         </div>` : (srcUrl && !ytId ? `
         <div>
-          <a class="meal-modal-link" href="${srcUrl}" target="_blank" rel="noopener">
+          <a class="meal-modal-link" href="${_url(srcUrl)}" target="_blank" rel="noopener">
             <i class="fa-solid fa-arrow-up-right-from-square"></i> View original recipe
           </a>
         </div>` : '')}
@@ -919,8 +937,8 @@ function _swapCardHTML(idx, r) {
   const key = `${idx}-${_swapStoreCounter++}`;
   _swapRecipeStore[key] = r;
   return `<div class="swap-suggestion-card" onclick="swapMeal(${idx}, '${key}')">
-    <div class="swap-sugg-name">${r.name || 'Recipe'}</div>
-    <div class="swap-sugg-meta">${cal} kcal · ${prot}g protein ${costStr}${cat ? ' · ' + cat : ''}</div>
+    <div class="swap-sugg-name">${_safe(r.name || 'Recipe')}</div>
+    <div class="swap-sugg-meta">${cal} kcal · ${prot}g protein ${costStr}${cat ? ' · ' + _safe(cat) : ''}</div>
   </div>`;
 }
 
@@ -993,6 +1011,11 @@ async function rateRecipe(name, delta, cardIdx) {
   } catch (e) { /* ignore */ }
 }
 
+// Recipes list amounts for all their servings; the plan gives each person one.
+// The dataset leaves servings empty for some recipes: count those as 4.
+const _servings = m => +m.RecipeServings || (m.RecipeId ? 4 : 1);
+const _people   = () => S.mealPlan?.[0]?.People || S._planParams?.people || 1;
+
 async function generateShoppingList() {
   if (!S.mealPlan) return;
   S.plannerStep = 3;
@@ -1005,15 +1028,15 @@ async function generateShoppingList() {
     if (m.ingredients_json) {
       try {
         const parsed = JSON.parse(m.ingredients_json);
-        parsed.forEach(p => items.push({ Ingredient: p.i, Quantity: p.q }));
+        parsed.forEach(p => items.push({ Ingredient: p.i, Quantity: p.q, Servings: _servings(m) }));
       } catch (e) { /* skip */ }
     } else if (m.ingredients) {
-      m.ingredients.split(',').forEach(ing => items.push({ Ingredient: ing.trim(), Quantity: '' }));
+      m.ingredients.split(',').forEach(ing => items.push({ Ingredient: ing.trim(), Quantity: '', Servings: _servings(m) }));
     }
   });
 
   try {
-    const res = await api.post('/api/shopping-list/generate', { items, groq_key: S.settings.groqKey, people: S._planParams?.people || 1 });
+    const res = await api.post('/api/shopping-list/generate', { items, groq_key: S.settings.groqKey, people: _people() });
     if (res.ok && res.shopping_list) {
       S.shoppingList = res.shopping_list;
       save('shoppingList');
@@ -1054,32 +1077,33 @@ function renderPlannerShop(el) {
         <tbody>
           ${S.shoppingList.map((item, i) => {
             const mq = (item.match_quality || 'exact');
-            const reason = (item.match_reason || '').replace(/"/g, '&quot;');
+            const reason = _safe(item.match_reason);
             const rowCls = mq === 'alternative' ? 'row-alternative' : (mq === 'none' ? 'row-missing' : '');
             const badge = mq === 'alternative'
               ? ` <i class="fa-solid fa-circle-info match-badge" title="${reason || 'Alternative match'}"></i>`
               : (mq === 'none' ? ` <i class="fa-solid fa-triangle-exclamation match-badge" title="${reason || 'No match found'}"></i>` : '');
-            const skuText = item.SKU || '';
+            const skuText = _safe(item.SKU);
             const skuCell = item.Link
-              ? `<a href="${item.Link}" target="_blank">${skuText}</a>${badge}`
+              ? `<a href="${_url(item.Link)}" target="_blank" rel="noopener">${skuText}</a>${badge}`
               : `${skuText}${badge}`;
             const titleAttr = reason ? ` title="${reason}"` : '';
             return `<tr class="${rowCls}"${titleAttr}>
-              <td><strong>${item.Ingredient || ''}</strong></td>
-              <td>${item['Qty Needed'] || ''}</td>
+              <td><strong>${_safe(item.Ingredient || '')}</strong></td>
+              <td>${_safe(item['Qty Needed'] || '')}</td>
               <td>${skuCell}</td>
-              <td>${item['Pack Size'] || ''}</td>
+              <td>${_safe(item['Pack Size'] || '')}</td>
               <td>
                 <div class="qty-adjuster">
+                  ${_isSold(item) ? `
                   <button class="qty-btn" onclick="adjustShopCount(${i},-1)" title="Decrease">−</button>
                   <span class="qty-val" id="shop-count-${i}">${item.Count || 1}</span>
-                  <button class="qty-btn" onclick="adjustShopCount(${i},1)" title="Increase">+</button>
+                  <button class="qty-btn" onclick="adjustShopCount(${i},1)" title="Increase">+</button>` : '<span class="qty-val">0</span>'}
                 </div>
               </td>
               <td>&euro;${(parseFloat(item['Unit Price']) || 0).toFixed(2)}</td>
               <td><strong id="shop-total-${i}">&euro;${(parseFloat(item['Total Price']) || 0).toFixed(2)}</strong></td>
               <td style="white-space:nowrap">
-                <button class="btn-shop-action btn-shop-add" title="Add to basket" onclick='addShopItemToBasket(${i})'><i class="fa-solid fa-basket-shopping"></i> Add</button>
+                ${_isSold(item) ? `<button class="btn-shop-action btn-shop-add" title="Add to basket" onclick='addShopItemToBasket(${i})'><i class="fa-solid fa-basket-shopping"></i> Add</button>` : ''}
                 <button class="btn-shop-action btn-shop-remove" title="Remove from list" onclick='removeShopItem(${i})'><i class="fa-solid fa-xmark"></i> Remove</button>
                 <button class="btn-shop-action btn-shop-alt" title="Find alternative products" onclick='findAlternative(${i})'><i class="fa-solid fa-arrows-rotate"></i> Alternative</button>
               </td>
@@ -1132,23 +1156,26 @@ function renderPlannerShop(el) {
     </div>
     <div style="margin-top:20px">
       <h3 style="font-size:.9rem;font-weight:600;margin-bottom:8px"><i class="fa-solid fa-chart-pie"></i> Shopping Analytics</h3>
-      <iframe id="dash-shopping" src="/dash/shopping?t=${Date.now()}" style="width:100%;height:600px;border:none;border-radius:6px" loading="lazy"></iframe>
+      <iframe id="dash-shopping" src="/dash/shopping?v=${VISITOR}&t=${Date.now()}" style="width:100%;height:600px;border:none;border-radius:6px" loading="lazy"></iframe>
     </div>
   `;
 }
 
+const _isSold = item => item.match_quality !== 'none' && item.SKU !== 'Not found';
+
 function addShopItemToBasket(idx) {
   const item = S.shoppingList[idx];
-  if (!item) return;
+  if (!item || !_isSold(item)) return;
   addToBasket({ name: item.SKU || item.Ingredient, price: parseFloat(item['Unit Price']) || 0, qty: item['Pack Size'] || '1 unit', url: item.Link || '', count: parseInt(item.Count) || 1 });
 }
 
 function addAllToBasket() {
-  S.shoppingList.forEach((item) => {
+  const sold = S.shoppingList.filter(_isSold);
+  sold.forEach((item) => {
     S.basket.push({ name: item.SKU || item.Ingredient, price: parseFloat(item['Unit Price']) || 0, qty: item['Pack Size'] || '1 unit', url: item.Link || '', count: parseInt(item.Count) || 1 });
   });
   save('basket'); updateBadge();
-  toast(`Added ${S.shoppingList.length} items to basket`, 'success');
+  toast(`Added ${sold.length} item${sold.length !== 1 ? 's' : ''} to basket`, 'success');
 }
 
 async function packFeedback(idx, vote) {
@@ -1169,7 +1196,7 @@ async function packFeedback(idx, vote) {
 function removeShopItem(idx) {
   S.shoppingList.splice(idx, 1);
   save('shoppingList');
-  renderPlannerShop(document.getElementById('content'));
+  renderPlannerShop(document.getElementById('planner-content'));
   toast('Item removed from list', 'success');
 }
 
@@ -1220,12 +1247,12 @@ async function findAlternative(idx) {
 
     if (products.length) {
       panelContent.innerHTML = `
-        <div class="alt-panel-header">5 closest Mercadona alternatives for <strong>${q}</strong></div>
+        <div class="alt-panel-header">5 closest Mercadona alternatives for <strong>${_safe(q)}</strong></div>
         ${products.map((p, j) => `
           <div class="alt-option">
             <div class="alt-option-info">
-              ${p.url || p.URL ? `<a href="${p.url || p.URL}" target="_blank" class="alt-option-name">${p.name || p.Name || ''}</a>` : `<span class="alt-option-name">${p.name || p.Name || ''}</span>`}
-              <span class="alt-option-meta">${p.unit || p.Unit || ''} &nbsp;·&nbsp; <strong>&euro;${parseFloat(p.price || p.Price || 0).toFixed(2)}</strong></span>
+              ${p.url || p.URL ? `<a href="${_url(p.url || p.URL)}" target="_blank" rel="noopener" class="alt-option-name">${_safe(p.name || p.Name || '')}</a>` : `<span class="alt-option-name">${_safe(p.name || p.Name || '')}</span>`}
+              <span class="alt-option-meta">${_safe(p.unit || p.Unit || '')} &nbsp;·&nbsp; <strong>&euro;${parseFloat(p.price || p.Price || 0).toFixed(2)}</strong></span>
             </div>
             <button class="btn-shop-action btn-shop-add" style="padding:4px 10px;font-size:.72rem" onclick='pickAlternative(${idx},${j})'>Use this</button>
           </div>
@@ -1237,9 +1264,15 @@ async function findAlternative(idx) {
   } catch (e) {
     const isWaking = e.message && e.message.includes('waking');
     panelContent.innerHTML = isWaking
-      ? `<span style="color:var(--warning,#f59e0b)" class="text-sm">⏳ ${e.message} <button onclick="findAlternative(${idx})" style="margin-left:8px;font-size:.75rem;padding:2px 8px" class="btn btn-sm">Retry</button></span>`
-      : `<span style="color:var(--error)" class="text-sm">Error loading alternatives: ${e.message}</span>`;
+      ? `<span style="color:var(--warning,#f59e0b)" class="text-sm">⏳ ${_safe(e.message)} <button onclick="findAlternative(${idx})" style="margin-left:8px;font-size:.75rem;padding:2px 8px" class="btn btn-sm">Retry</button></span>`
+      : `<span style="color:var(--error)" class="text-sm">Error loading alternatives: ${_safe(e.message)}</span>`;
   }
+}
+
+// Packs needed when both texts use the same unit ("900 g" and "500 g" give 2), else 0
+function _packsFor(needed, pack) {
+  const [a, unitA] = String(needed || '').split(' '), [b, unitB] = String(pack || '').split(' ');
+  return unitA && unitA === unitB && +b > 0 ? Math.max(1, Math.ceil(a / b)) : 0;
 }
 
 function pickAlternative(itemIdx, altIdx) {
@@ -1253,13 +1286,14 @@ function pickAlternative(itemIdx, altIdx) {
   item.SKU = p.name || p.Name || item.SKU;
   item.Link = p.url || p.URL || '';
   item['Unit Price'] = parseFloat(p.price || p.Price || 0);
-  item['Pack Size'] = p.unit || p.Unit || item['Pack Size'];
+  item['Pack Size'] = p.pack || p.unit || p.Unit || item['Pack Size'];
+  item.Count = _packsFor(item['Qty Needed'], p.pack) || Math.max(1, parseInt(item.Count) || 1);
   item['Total Price'] = item['Unit Price'] * (parseInt(item.Count) || 1);
   item.match_quality = 'alternative';
   item.match_reason = 'Manually selected alternative';
 
   save('shoppingList');
-  renderPlannerShop(document.getElementById('content'));
+  renderPlannerShop(document.getElementById('planner-content'));
   toast(`Switched to: ${item.SKU}`, 'success');
 }
 
@@ -1307,9 +1341,9 @@ function _appendDebateBubble(role, agentId, content) {
     const cfg = DEBATE_AGENTS[agentId] || { emoji: '🤖', label: agentId, cls: '' };
     div.className = `debate-bubble ${cfg.cls}`;
     div.innerHTML = `
-      <div class="debate-avatar">${cfg.emoji}</div>
+      <div class="debate-avatar">${_safe(cfg.emoji)}</div>
       <div style="min-width:0;flex:1">
-        <div class="debate-agent-label">${cfg.label}</div>
+        <div class="debate-agent-label">${_safe(cfg.label)}</div>
         <div class="debate-bubble-content" id="debate-bc-${Date.now()}">${safe}</div>
       </div>`;
     // Inject action buttons into the bubble-content div after creation
@@ -1335,9 +1369,9 @@ function _addDebateTyping(agentId) {
   div.className = `debate-bubble ${cfg.cls}`;
   div.id = `debate-typing-${agentId}`;
   div.innerHTML = `
-    <div class="debate-avatar">${cfg.emoji}</div>
+    <div class="debate-avatar">${_safe(cfg.emoji)}</div>
     <div>
-      <div class="debate-agent-label">${cfg.label}</div>
+      <div class="debate-agent-label">${_safe(cfg.label)}</div>
       <div class="debate-bubble-content debate-typing-dots">⚙️ Running tools…</div>
     </div>`;
   thread.appendChild(div);
@@ -1397,7 +1431,7 @@ function _renderDebateActions(actions, bubbleContentEl) {
     const btn = document.createElement('button');
     const isReplace = act.type === 'replace';
     btn.className = `debate-action-btn ${isReplace ? 'btn-replace' : 'btn-add'}`;
-    btn.innerHTML = `<i class="fa-solid fa-${isReplace ? 'arrows-rotate' : 'plus'}"></i> ${act.label || (isReplace ? 'Stage replacement' : 'Add to list')}`;
+    btn.innerHTML = `<i class="fa-solid fa-${isReplace ? 'arrows-rotate' : 'plus'}"></i> ${_safe(act.label || (isReplace ? 'Stage replacement' : 'Add to list'))}`;
     btn.onclick = () => _stageDebateAction(act, btn);
     wrap.appendChild(btn);
   });
@@ -1478,7 +1512,7 @@ function _renderDebateStagingPanel() {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:.82rem';
     row.innerHTML = `
-      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${item.name}">${item.name}</span>
+      <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${_safe(item.name)}">${_safe(item.name)}</span>
       <span style="color:var(--text-light);white-space:nowrap">€${item.price.toFixed(2)}</span>
       <div style="display:flex;align-items:center;gap:4px">
         <button onclick="_stagingAdjust('${item.id}',-1)" style="width:22px;height:22px;border:1px solid var(--border);background:var(--surface-alt);border-radius:4px;cursor:pointer;font-size:.8rem;display:flex;align-items:center;justify-content:center">−</button>
@@ -1613,6 +1647,77 @@ function _initBasketDragDrop() {
   });
 }
 
+// ── Product card ─────────────────────────────────────────────────────────────
+// Ingredients and allergens come from Mercadona, calories from Open Food Facts (by barcode).
+async function _openFoodFacts(ean) {
+  // Barcodes starting with 2 are in-store codes. Other shops reuse them, so a match could be another food.
+  if (!ean || ean.startsWith('2')) return null;
+  const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${ean}.json?fields=nutriments,nutriscore_grade,nova_group`);
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`Open Food Facts ${r.status}`);
+  return (await r.json()).product || null;
+}
+
+function _nutritionHtml(food) {
+  const n = food?.nutriments || {};
+  if (n['energy-kcal_100g'] == null) return '<p>No calorie data for this product.</p>';
+  const tile = (label, key, unit) => `
+    <div class="meal-modal-macro"><span class="macro-lbl">${label}</span><span class="macro-num">${
+      n[key] == null ? 'n/a' : `${Math.round(n[key] * 10) / 10}<small style="font-size:.65rem;font-weight:500"> ${unit}</small>`}</span></div>`;
+  const scores = [
+    /^[a-e]$/.test(food.nutriscore_grade) && `Nutri-Score ${food.nutriscore_grade.toUpperCase()} (A is best, E is worst)`,
+    food.nova_group && `Processing level ${+food.nova_group} of 4 (NOVA)`,
+  ].filter(Boolean);
+  return `
+    <div>
+      <div class="meal-modal-section-title">Per 100 g or 100 ml</div>
+      <div class="meal-modal-macros">
+        ${tile('🔥 Calories', 'energy-kcal_100g', 'kcal')}${tile('💪 Protein', 'proteins_100g', 'g')}${tile('🌾 Carbs', 'carbohydrates_100g', 'g')}${tile('🫒 Fat', 'fat_100g', 'g')}
+      </div>
+    </div>
+    <div class="meal-modal-meta">${scores.map(s => `<span>${s}</span>`).join('')}
+      <span>Source: <a href="https://world.openfoodfacts.org" target="_blank" rel="noopener">Open Food Facts</a> (ODbL)</span></div>`;
+}
+
+async function openProductCard(idx) {
+  const item = S.basket[idx];
+  if (!item) return;
+  closeMealModal();
+  const overlay = document.createElement('div');
+  overlay.className = 'meal-modal-overlay';
+  overlay.id = 'meal-modal-overlay';
+  overlay.onclick = e => { if (e.target === overlay) closeMealModal(); };
+  const draw = body => {
+    overlay.innerHTML = `
+      <div class="meal-modal">
+        <div class="meal-modal-header">
+          <div>
+            <div class="meal-modal-slot">&euro;${(item.price || 0).toFixed(2)} · ${_safe(item.qty)}</div>
+            <h2>${_safe(item.name)}</h2>
+          </div>
+          <button class="meal-modal-close" onclick="closeMealModal()" title="Close">✕</button>
+        </div>
+        <div class="meal-modal-body">${body}</div>
+      </div>`;
+  };
+  draw('<p>Loading…</p>');
+  document.body.appendChild(overlay);
+  document.addEventListener('keydown', _mealModalKeyHandler);
+
+  const id = (item.url || '').match(/\/product\/([\d.]+)/)?.[1];
+  if (!id) return draw('<p>This item is not linked to a Mercadona product.</p>');
+  const link = `<a class="meal-modal-link" href="${_url(item.url)}" target="_blank" rel="noopener"><i class="fa-solid fa-arrow-up-right-from-square"></i> Open on Mercadona</a>`;
+  const product = await api.get(`/api/product/${id}`).catch(() => ({}));
+  if (!product.ok) return draw(`<p>Mercadona has no details for this product right now.</p>${link}`);
+  const nutrition = await _openFoodFacts(product.ean).then(_nutritionHtml)
+    .catch(() => '<p>Could not load the calories. Please try again in a minute.</p>');
+  const section = (title, text) => `<div><div class="meal-modal-section-title">${title}</div><div class="meal-modal-instructions">${_safe(text)}</div></div>`;
+  draw(nutrition
+    + section('Allergens', product.allergens || 'Mercadona does not list them here. Check the label.')
+    + (product.ingredients ? section('Ingredients', product.ingredients) : '')
+    + link);
+}
+
 // ── Basket ───────────────────────────────────────────────────────────────────
 function renderBasket(el) {
   const total = S.basket.reduce((s, i) => s + (i.price * (i.count || 1)), 0);
@@ -1636,10 +1741,10 @@ function renderBasket(el) {
             ${S.basket.map((item, i) => `
             <div class="bitem" draggable="true" data-idx="${i}">
               <span class="drag-h"><i class="fa-solid fa-grip-vertical"></i></span>
-              <div class="bitem-img">${item.name ? item.name[0].toUpperCase() : '?'}</div>
+              <div class="bitem-img">${_safe(item.name ? item.name[0].toUpperCase() : '?')}</div>
               <div class="bitem-info">
-                <div class="bitem-name">${item.url ? `<a href="${item.url}" target="_blank" style="color:inherit;text-decoration:none">${item.name}</a>` : item.name}</div>
-                <div class="bitem-sub">${item.qty || ''}</div>
+                <div class="bitem-name"><a href="${_url(item.url)}" onclick="openProductCard(${i});return false" style="color:inherit;text-decoration:none">${_safe(item.name)}</a></div>
+                <div class="bitem-sub">${_safe(item.qty || '')}</div>
               </div>
               <div class="qty-ctrl">
                 <button class="qty-btn" onclick="changeBasketCount(${i},-1)"><i class="fa-solid fa-minus"></i></button>
@@ -1694,15 +1799,15 @@ function renderBasket(el) {
         const res = await api.get(`/api/mercadona/search?q=${encodeURIComponent(q)}&top_k=8`);
         if (res.ok && res.products.length) {
           resultsEl.innerHTML = res.products.map(p => `
-            <div class="search-result-item" data-product='${JSON.stringify(p).replace(/'/g,"&#39;")}'>
-              <span>${p.name}</span>
+            <div class="search-result-item" data-product="${_safe(JSON.stringify(p))}">
+              <span>${_safe(p.name)}</span>
               <span class="search-result-price">&euro;${(parseFloat(p.price) || 0).toFixed(2)}</span>
             </div>`).join('');
           resultsEl.classList.add('show');
           resultsEl.querySelectorAll('.search-result-item').forEach(item => {
             item.addEventListener('click', () => {
               const p = JSON.parse(item.dataset.product);
-              addToBasket({ name: p.name, price: p.price, qty: p.unit || '1 unit', url: p.url || '' });
+              addToBasket({ name: p.name, price: p.price, qty: p.pack || p.unit || '1 unit', url: p.url || '' });
               resultsEl.classList.remove('show');
               searchInput.value = '';
               renderBasket(el);
@@ -1768,10 +1873,10 @@ function renderCalendar(el) {
       ${days.map(day => {
         const meals = S.mealPlan.filter(m => m.Day === day);
         return `<div class="cal-day">
-          <div class="cal-day-header">${day}</div>
+          <div class="cal-day-header">${_safe(day)}</div>
           ${meals.map(m => `<div class="cal-meal">
-            <div class="cal-meal-slot">${m.Meal || ''}</div>
-            <div class="cal-meal-name">${m.name || 'Unknown'}</div>
+            <div class="cal-meal-slot">${_safe(m.Meal || '')}</div>
+            <div class="cal-meal-name">${_safe(m.name || 'Unknown')}</div>
             <div class="cal-meal-cals">${Math.round(m.calories || 0)} kcal</div>
           </div>`).join('')}
         </div>`;
@@ -1780,11 +1885,20 @@ function renderCalendar(el) {
   `;
 }
 
-function exportICS() {
+async function exportICS() {
   if (!S.mealPlan) return;
-  const url = `/api/calendar/export?plan_json=${encodeURIComponent(JSON.stringify(S.mealPlan))}`;
-  window.open(url, '_blank');
-  toast('Calendar file downloading', 'success');
+  try {
+    const r = await fetch('/api/calendar/export', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ meal_plan: S.mealPlan }),
+    });
+    if (!r.ok) throw new Error(`Server error ${r.status}`);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await r.blob());
+    link.download = 'meal_plan.ics';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    toast('Calendar file downloaded', 'success');
+  } catch (e) { toast('Could not export the calendar: ' + e.message, 'error'); }
 }
 
 // ── Recipes ──────────────────────────────────────────────────────────────────
@@ -1947,7 +2061,7 @@ function _setRecipeRating(val) {
   if (slider) { slider.value = val; _updateStarDisplay(val); }
 }
 
-async function submitRecipe(editIdx = null) {
+async function submitRecipe(editId = null) {
   const name = document.getElementById('r-name')?.value?.trim();
   if (!name) { toast('Recipe name is required', 'error'); return; }
   const payload = {
@@ -1965,13 +2079,9 @@ async function submitRecipe(editIdx = null) {
   };
   try {
     let res;
-    if (editIdx !== null) {
+    if (editId !== null) {
       // Update existing recipe
-      res = await fetch(`/api/recipes/user/${editIdx}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      }).then(r => r.json());
+      res = await api.send('PUT', `/api/recipes/user/${editId}`, payload);
       if (res.ok) { toast('Recipe updated!', 'success'); renderRecipeBrowse(); document.querySelector('.tab[data-tab="browse"]')?.click(); }
     } else {
       res = await api.post('/api/recipes/submit', payload);
@@ -1991,7 +2101,7 @@ async function renderRecipeBrowse() {
       c.innerHTML = `<div class="empty-state"><i class="fa-solid fa-book-open"></i><p>No user recipes yet. Submit one!</p></div>`;
       return;
     }
-    c.innerHTML = `<div class="recipe-card-grid">${recipes.map((r, idx) => {
+    c.innerHTML = `<div class="recipe-card-grid">${recipes.map(r => {
       const ratingVal = r.rating != null && r.rating > 0 ? r.rating : null;
       const starsHtml = ratingVal
         ? Array.from({length:5},(_,i)=>`<i class="fa-solid fa-star" style="color:${i<Math.round(ratingVal)?'#f59e0b':'#d1d5db'};font-size:.6rem"></i>`).join('')
@@ -2006,15 +2116,15 @@ async function renderRecipeBrowse() {
       <div class="rc">
         <div class="rc-top">
           <span class="rc-badge"><i class="fa-solid fa-user"></i> Custom</span>
-          <div class="rc-actions">
-            <button class="rc-btn-edit" onclick="editRecipe(${idx})" title="Edit"><i class="fa-solid fa-pen"></i></button>
-            <button class="rc-btn-del"  onclick="deleteRecipe(${idx})" title="Delete"><i class="fa-solid fa-trash"></i></button>
-          </div>
+          ${r.mine ? `<div class="rc-actions">
+            <button class="rc-btn-edit" onclick="editRecipe('${_safe(r.id)}')" title="Edit"><i class="fa-solid fa-pen"></i></button>
+            <button class="rc-btn-del"  onclick="deleteRecipe('${_safe(r.id)}')" title="Delete"><i class="fa-solid fa-trash"></i></button>
+          </div>` : ''}
         </div>
-        <h4 class="rc-name">${r.name || 'Untitled'}</h4>
+        <h4 class="rc-name">${_safe(r.name || 'Untitled')}</h4>
         <div class="rc-pills">
-          <span class="rc-pill grey"><i class="fa-solid fa-tag"></i> ${r.category || 'Main'}</span>
-          <span class="rc-pill grey"><i class="fa-solid fa-clock"></i> ${r.prep_time || 30} min</span>
+          <span class="rc-pill grey"><i class="fa-solid fa-tag"></i> ${_safe(r.category || 'Main')}</span>
+          <span class="rc-pill grey"><i class="fa-solid fa-clock"></i> ${_safe(r.prep_time || 30)} min</span>
           <span class="rc-pill grey">${starsHtml}</span>
         </div>
         <div class="rc-macros">
@@ -2023,9 +2133,9 @@ async function renderRecipeBrowse() {
           <div class="rc-macro"><div class="rc-macro-val" style="color:#f59e0b">${carb}g</div><div class="rc-macro-lbl">Carbs</div></div>
           <div class="rc-macro"><div class="rc-macro-val" style="color:#00a651">${fat}g</div><div class="rc-macro-lbl">Fat</div></div>
         </div>
-        ${r.ingredients ? `<p class="rc-ingredients">${r.ingredients.substring(0,110)}${r.ingredients.length>110?'…':''}</p>` : ''}
+        ${r.ingredients ? `<p class="rc-ingredients">${_safe(r.ingredients.substring(0,110))}${r.ingredients.length>110?'…':''}</p>` : ''}
         ${hasLink ? `
-        <a href="${r.source_url}" target="_blank" rel="noopener" class="rc-link ${isYT?'yt':'web'}">
+        <a href="${_url(r.source_url)}" target="_blank" rel="noopener" class="rc-link ${isYT?'yt':'web'}">
           <i class="fa-${isYT?'brands fa-youtube':'solid fa-arrow-up-right-from-square'}"></i>
           ${isYT ? 'Watch on YouTube' : 'View source'}
         </a>` : ''}
@@ -2034,20 +2144,19 @@ async function renderRecipeBrowse() {
   } catch (e) { c.innerHTML = `<div class="empty-state"><p>Failed to load recipes</p></div>`; }
 }
 
-async function deleteRecipe(idx) {
+async function deleteRecipe(id) {
   if (!confirm('Delete this recipe? This cannot be undone.')) return;
   try {
-    const res = await fetch(`/api/recipes/user/${idx}`, { method: 'DELETE' }).then(r => r.json());
+    const res = await api.send('DELETE', `/api/recipes/user/${id}`);
     if (res.ok) { toast('Recipe deleted', 'success'); renderRecipeBrowse(); }
     else toast(res.error || 'Failed to delete', 'error');
   } catch (e) { toast('Network error', 'error'); }
 }
 
-function editRecipe(idx) {
+function editRecipe(id) {
   // Switch to Submit tab and pre-fill form with existing data
-  fetch('/api/recipes/user').then(r => r.json()).then(res => {
-    const recipes = res.recipes || [];
-    const r = recipes[idx];
+  api.get('/api/recipes/user').then(res => {
+    const r = (res.recipes || []).find(x => x.id === id);
     if (!r) return;
     // Switch to submit tab
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -2073,7 +2182,7 @@ function editRecipe(idx) {
       const btn = document.querySelector('#recipe-tab-content .btn-primary');
       if (btn) {
         btn.innerHTML = '<i class="fa-solid fa-floppy-disk"></i> Save Changes';
-        btn.onclick = () => submitRecipe(idx);
+        btn.onclick = () => submitRecipe(id);
       }
       toast(`Editing "${r.name}" — make your changes and save`, 'success');
     }, 50);
@@ -2102,7 +2211,7 @@ function renderHistory(el) {
       <div class="history-body">
         <div class="table-wrap">
           <table><thead><tr><th>Product</th><th>Count</th><th>Price</th></tr></thead><tbody>
-            ${(h.items || []).map(it => `<tr><td>${it.name}</td><td>${it.count || 1}</td><td>&euro;${((it.price||0)*(it.count||1)).toFixed(2)}</td></tr>`).join('')}
+            ${(h.items || []).map(it => `<tr><td>${_safe(it.name)}</td><td>${it.count || 1}</td><td>&euro;${((it.price||0)*(it.count||1)).toFixed(2)}</td></tr>`).join('')}
           </tbody></table>
         </div>
       </div>
@@ -2112,7 +2221,7 @@ function renderHistory(el) {
       <h3 style="font-size:.9rem;font-weight:600;margin-bottom:8px;color:var(--text-light)">
         <i class="fa-solid fa-chart-line" style="margin-right:6px;color:var(--primary)"></i>Spending Analytics
       </h3>
-      <iframe id="dash-history" src="/dash/history?t=${Date.now()}"
+      <iframe id="dash-history" src="/dash/history?v=${VISITOR}&t=${Date.now()}"
         style="width:100%;height:480px;border:none;border-radius:6px;background:#fff" loading="lazy"></iframe>
     </div>`;
 }
@@ -2158,7 +2267,7 @@ function renderFridge(el) {
     if (!container) return;
     container.innerHTML = fridgeIngredients.map((ing, i) =>
       `<span class="chip" style="cursor:default">
-        ${ing}
+        ${_safe(ing)}
         <button onclick="this.parentElement.remove();fridgeIngredients_remove(${i})" style="background:none;border:none;cursor:pointer;padding:0 0 0 6px;color:var(--text-light)">&times;</button>
       </span>`
     ).join('');
@@ -2176,7 +2285,7 @@ function renderFridge(el) {
     if (!container) return;
     container.innerHTML = fridgeIngredients.map((ing, i) =>
       `<span class="chip" style="cursor:default;display:inline-flex;align-items:center;gap:4px">
-        ${ing}
+        ${_safe(ing)}
         <span onclick="window._fridgeRemove(${i})" style="cursor:pointer;opacity:.6;font-weight:700">&times;</span>
       </span>`
     ).join('');
@@ -2206,7 +2315,7 @@ function renderFridge(el) {
 
   document.getElementById('btn-fridge-search')?.addEventListener('click', async () => {
     if (!fridgeIngredients.length) { toast('Add at least one ingredient first', 'error'); return; }
-    if (!S.settings.groqKey) { toast('Set your Groq API key in Settings', 'error'); return; }
+    if (!_hasAi()) { toast('Set your Groq API key in Settings', 'error'); return; }
 
     const results = document.getElementById('fridge-results');
     results.innerHTML = `<div class="card" style="text-align:center;padding:32px">
@@ -2220,7 +2329,7 @@ function renderFridge(el) {
         api_key: S.settings.groqKey,
       });
 
-      if (!res.ok) { results.innerHTML = `<div class="card"><p class="text-muted">${res.error || 'Error occurred.'}</p></div>`; return; }
+      if (!res.ok) { results.innerHTML = `<div class="card"><p class="text-muted">${_safe(res.error || 'Error occurred.')}</p></div>`; return; }
 
       if (res.path === 'database') {
         results.innerHTML = `
@@ -2232,22 +2341,22 @@ function renderFridge(el) {
             <div class="card" style="margin-bottom:14px">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
                 <div>
-                  <h3 style="margin:0 0 4px;font-size:1rem">${r.name}</h3>
-                  <span class="tag">${r.category || 'Recipe'}</span>
+                  <h3 style="margin:0 0 4px;font-size:1rem">${_safe(r.name)}</h3>
+                  <span class="tag">${_safe(r.category || 'Recipe')}</span>
                 </div>
                 <div style="text-align:right;font-size:.85rem;color:var(--text-light)">
                   ${r.calories ? `<div>${Math.round(r.calories)} kcal</div>` : ''}
-                  ${r.prep_time ? `<div>${r.prep_time} min</div>` : ''}
+                  ${r.prep_time ? `<div>${_safe(r.prep_time)} min</div>` : ''}
                 </div>
               </div>
               ${r.matched_fridge?.length ? `
                 <p class="text-sm" style="margin:10px 0 4px"><strong>Uses from your fridge:</strong>
-                  ${r.matched_fridge.map(i => `<span class="chip" style="background:var(--primary-light);color:var(--primary)">${i}</span>`).join(' ')}
+                  ${r.matched_fridge.map(i => `<span class="chip" style="background:var(--primary-light);color:var(--primary)">${_safe(i)}</span>`).join(' ')}
                 </p>` : ''}
               ${r.ingredients?.length ? `
                 <details style="margin-top:8px">
                   <summary class="text-sm text-muted" style="cursor:pointer">All ingredients (${r.ingredients.length})</summary>
-                  <p class="text-sm" style="margin-top:6px">${r.ingredients.join(', ')}</p>
+                  <p class="text-sm" style="margin-top:6px">${_safe(r.ingredients.join(', '))}</p>
                 </details>` : ''}
             </div>`).join('')}`;
       } else if (res.path === 'generated') {
@@ -2258,34 +2367,34 @@ function renderFridge(el) {
             <span class="text-muted text-sm">No strong DB match found — Groq created this for you</span>
           </div>
           <div class="card">
-            <h3 style="margin:0 0 8px;font-size:1.1rem">${r.name || 'Generated Recipe'}</h3>
+            <h3 style="margin:0 0 8px;font-size:1.1rem">${_safe(r.name || 'Generated Recipe')}</h3>
             <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;font-size:.85rem;color:var(--text-light)">
-              ${r.servings ? `<span><i class="fa-solid fa-users"></i> ${r.servings} servings</span>` : ''}
-              ${r.prep_time_minutes ? `<span><i class="fa-solid fa-clock"></i> ${r.prep_time_minutes} min</span>` : ''}
-              ${r.estimated_nutrition?.calories ? `<span><i class="fa-solid fa-fire"></i> ~${r.estimated_nutrition.calories} kcal</span>` : ''}
-              ${r.estimated_nutrition?.protein_g ? `<span><i class="fa-solid fa-dumbbell"></i> ${r.estimated_nutrition.protein_g}g protein</span>` : ''}
+              ${r.servings ? `<span><i class="fa-solid fa-users"></i> ${_safe(r.servings)} servings</span>` : ''}
+              ${r.prep_time_minutes ? `<span><i class="fa-solid fa-clock"></i> ${_safe(r.prep_time_minutes)} min</span>` : ''}
+              ${r.estimated_nutrition?.calories ? `<span><i class="fa-solid fa-fire"></i> ~${_safe(r.estimated_nutrition.calories)} kcal</span>` : ''}
+              ${r.estimated_nutrition?.protein_g ? `<span><i class="fa-solid fa-dumbbell"></i> ${_safe(r.estimated_nutrition.protein_g)}g protein</span>` : ''}
             </div>
             ${r.uses_from_fridge?.length ? `
               <p class="text-sm" style="margin-bottom:8px"><strong>Uses from your fridge:</strong>
-                ${r.uses_from_fridge.map(i => `<span class="chip" style="background:var(--primary-light);color:var(--primary)">${i}</span>`).join(' ')}
+                ${r.uses_from_fridge.map(i => `<span class="chip" style="background:var(--primary-light);color:var(--primary)">${_safe(i)}</span>`).join(' ')}
               </p>` : ''}
             ${r.additional_ingredients?.length ? `
-              <p class="text-sm" style="margin-bottom:12px"><strong>You'll also need:</strong> ${r.additional_ingredients.join(', ')}</p>` : ''}
+              <p class="text-sm" style="margin-bottom:12px"><strong>You'll also need:</strong> ${_safe(r.additional_ingredients.join(', '))}</p>` : ''}
             <details open>
               <summary class="text-sm" style="cursor:pointer;font-weight:600;margin-bottom:8px">Ingredients</summary>
-              <ul style="margin:6px 0 0;padding-left:20px;font-size:.9rem">${(r.ingredients || []).map(i => `<li>${i}</li>`).join('')}</ul>
+              <ul style="margin:6px 0 0;padding-left:20px;font-size:.9rem">${(r.ingredients || []).map(i => `<li>${_safe(i)}</li>`).join('')}</ul>
             </details>
             <details open style="margin-top:12px">
               <summary class="text-sm" style="cursor:pointer;font-weight:600;margin-bottom:8px">Instructions</summary>
-              <ol style="margin:6px 0 0;padding-left:20px;font-size:.9rem">${(r.instructions || []).map(s => `<li style="margin-bottom:6px">${s}</li>`).join('')}</ol>
+              <ol style="margin:6px 0 0;padding-left:20px;font-size:.9rem">${(r.instructions || []).map(s => `<li style="margin-bottom:6px">${_safe(s)}</li>`).join('')}</ol>
             </details>
-            ${r.tips ? `<p class="text-sm text-muted" style="margin-top:12px"><i class="fa-solid fa-lightbulb"></i> ${r.tips}</p>` : ''}
+            ${r.tips ? `<p class="text-sm text-muted" style="margin-top:12px"><i class="fa-solid fa-lightbulb"></i> ${_safe(r.tips)}</p>` : ''}
           </div>`;
       } else {
-        results.innerHTML = `<div class="card"><p class="text-muted">${res.error || 'Could not find or generate a recipe. Try different ingredients.'}</p></div>`;
+        results.innerHTML = `<div class="card"><p class="text-muted">${_safe(res.error || 'Could not find or generate a recipe. Try different ingredients.')}</p></div>`;
       }
     } catch (e) {
-      results.innerHTML = `<div class="card"><p class="text-muted">Network error: ${e.message}</p></div>`;
+      results.innerHTML = `<div class="card"><p class="text-muted">Network error: ${_safe(e.message)}</p></div>`;
     }
   });
 }
@@ -2328,7 +2437,7 @@ function renderNutritionMessages() {
     const isUser = m.role === 'user';
     const bubbleClass = isUser ? 'user-bubble' : (_isActionMsg(m.content) ? 'action-bubble' : 'ai-bubble');
     return `<div class="chat-msg ${isUser ? 'user' : 'assistant'}">
-      <div class="bubble ${bubbleClass}">${m.content.replace(/\n/g, '<br>')}</div>
+      <div class="bubble ${bubbleClass}">${_safe(m.content).replace(/\n/g, '<br>')}</div>
     </div>`;
   }).join('');
   c.scrollTop = c.scrollHeight;
@@ -2338,7 +2447,7 @@ async function sendNutritionMessage() {
   const input = document.getElementById('nutrition-input');
   const msg = input?.value?.trim();
   if (!msg) return;
-  if (!S.settings.groqKey) { toast('Set your Groq API key in Settings', 'error'); return; }
+  if (!_hasAi()) { toast('Set your Groq API key in Settings', 'error'); return; }
 
   _nutritionChat.push({ role: 'user', content: msg });
   input.value = '';
@@ -2700,15 +2809,15 @@ async function loadBodyNews(forceRefresh) {
     feed.innerHTML = articles.map(a => `
       <div style="padding:10px 0;border-bottom:1px solid var(--border);last-child:border-none">
         <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
-          <span style="font-size:.65rem;font-weight:600;padding:2px 6px;border-radius:9999px;background:var(--primary);color:#fff;white-space:nowrap">${a.source || 'Web'}</span>
-          ${a.date ? `<span class="text-muted" style="font-size:.65rem">${a.date.substring(0,16)}</span>` : ''}
+          <span style="font-size:.65rem;font-weight:600;padding:2px 6px;border-radius:9999px;background:var(--primary);color:#fff;white-space:nowrap">${_safe(a.source || 'Web')}</span>
+          ${a.date ? `<span class="text-muted" style="font-size:.65rem">${_safe(a.date.substring(0,16))}</span>` : ''}
         </div>
-        <a href="${a.url || '#'}" target="_blank" style="font-size:.8rem;font-weight:600;color:var(--text);text-decoration:none;line-height:1.3;display:block;margin-bottom:4px">${a.title || ''}</a>
-        ${a.summary ? `<p style="font-size:.72rem;color:var(--text-light);margin:0;line-height:1.4">${a.summary.substring(0,160)}…</p>` : ''}
+        <a href="${_url(a.url)}" target="_blank" rel="noopener" style="font-size:.8rem;font-weight:600;color:var(--text);text-decoration:none;line-height:1.3;display:block;margin-bottom:4px">${_safe(a.title || '')}</a>
+        ${a.summary ? `<p style="font-size:.72rem;color:var(--text-light);margin:0;line-height:1.4">${_safe(a.summary.substring(0,160))}…</p>` : ''}
       </div>
     `).join('');
   } catch (e) {
-    feed.innerHTML = `<p class="text-sm" style="color:var(--error);padding:8px">Failed to load news: ${e.message}</p>`;
+    feed.innerHTML = `<p class="text-sm" style="color:var(--error);padding:8px">Failed to load news: ${_safe(e.message)}</p>`;
   }
 }
 
@@ -2809,7 +2918,7 @@ function renderNutrientBars(data, meta) {
   });
   const matched = (data.matched_foods || []).join(', ');
   el.innerHTML = rows.join('') +
-    (matched ? `<p class="text-sm text-muted" style="margin-top:8px">Ingredients matched: ${matched}</p>` : '');
+    (matched ? `<p class="text-sm text-muted" style="margin-top:8px">Ingredients matched: ${_safe(matched)}</p>` : '');
 }
 
 function renderSupplements(supps) {
@@ -2825,18 +2934,18 @@ function renderSupplements(supps) {
   el.innerHTML = supps.map(s => `
     <div style="display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid var(--border)">
       <div style="flex-shrink:0;margin-top:2px">
-        <span style="font-size:.65rem;font-weight:700;padding:2px 7px;border-radius:9999px;background:${priorityColor[s.priority]||'#64748b'}20;color:${priorityColor[s.priority]||'#64748b'};border:1px solid ${priorityColor[s.priority]||'#64748b'}40;white-space:nowrap">${s.priority?.toUpperCase()}</span>
+        <span style="font-size:.65rem;font-weight:700;padding:2px 7px;border-radius:9999px;background:${priorityColor[s.priority]||'#64748b'}20;color:${priorityColor[s.priority]||'#64748b'};border:1px solid ${priorityColor[s.priority]||'#64748b'}40;white-space:nowrap">${_safe(s.priority?.toUpperCase())}</span>
       </div>
       <div style="flex:1;min-width:0">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <strong style="font-size:.85rem">${s.name}</strong>
-          <span class="text-muted" style="font-size:.75rem">${s.dose}</span>
+          <strong style="font-size:.85rem">${_safe(s.name)}</strong>
+          <span class="text-muted" style="font-size:.75rem">${_safe(s.dose)}</span>
           ${s.blueprint ? '<span style="font-size:.65rem;padding:1px 5px;border-radius:4px;background:#6366f120;color:#6366f1;font-weight:600">Blueprint</span>' : ''}
-          ${s.gap_pct != null ? `<span class="text-muted" style="font-size:.7rem">${s.gap_pct}% below DRI</span>` : ''}
+          ${s.gap_pct != null ? `<span class="text-muted" style="font-size:.7rem">${_safe(s.gap_pct)}% below DRI</span>` : ''}
         </div>
-        <p style="font-size:.75rem;color:var(--text-light);margin:3px 0 0;line-height:1.4">${s.rationale || ''}</p>
+        <p style="font-size:.75rem;color:var(--text-light);margin:3px 0 0;line-height:1.4">${_safe(s.rationale || '')}</p>
         ${s.amazon_url ? `
-        <a href="${s.amazon_url}" target="_blank" rel="noopener"
+        <a href="${_url(s.amazon_url)}" target="_blank" rel="noopener"
            style="display:inline-flex;align-items:center;gap:4px;margin-top:6px;font-size:.72rem;font-weight:600;
                   color:#ff9900;text-decoration:none;border:1px solid #ff990040;border-radius:9999px;
                   padding:2px 10px;background:#ff990010;transition:background .15s"
@@ -2854,7 +2963,7 @@ async function estimateMissingNutrients() {
     toast('Generate a meal plan first so the AI has ingredients to analyse', 'error');
     return;
   }
-  if (!S.settings.groqKey) {
+  if (!_hasAi()) {
     toast('Enter your Groq API key in Settings first', 'error');
     return;
   }
@@ -2964,9 +3073,7 @@ function _renderCoachMessages() {
     const bubbleClass = isUser ? 'user-bubble' : (_isActionMsg(m.content) ? 'action-bubble' : 'ai-bubble');
     bubble.className = `bubble ${bubbleClass}`;
     bubble.style.whiteSpace = 'pre-wrap';
-    const html = (m.content || '').replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">$1</a>');
-    bubble.innerHTML = html;
+    bubble.innerHTML = _linkify(m.content);
     wrap.appendChild(bubble);
     el.appendChild(wrap);
   });
@@ -2997,10 +3104,7 @@ function _appendCoachBubble(role, text, actions) {
   bubble.className = `bubble ${bubbleClass}`;
   bubble.style.whiteSpace = 'pre-wrap';
 
-  // Render markdown-like links: [text](url)
-  const html = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">$1</a>');
-  bubble.innerHTML = html;
+  bubble.innerHTML = _linkify(text);
   wrap.appendChild(bubble);
 
   // Render action buttons for assistant messages
@@ -3011,15 +3115,15 @@ function _appendCoachBubble(role, text, actions) {
       const btn = document.createElement('button');
       if (act.type === 'amazon') {
         btn.className = 'debate-action-btn btn-amazon';
-        btn.innerHTML = `<i class="fa-brands fa-amazon"></i> ${act.label || 'Buy on Amazon'}`;
-        btn.onclick = () => window.open(act.url, '_blank', 'noopener');
+        btn.innerHTML = `<i class="fa-brands fa-amazon"></i> ${_safe(act.label || 'Buy on Amazon')}`;
+        btn.onclick = () => /^https?:/i.test(act.url) && window.open(act.url, '_blank', 'noopener');
       } else if (act.type === 'add') {
         btn.className = 'debate-action-btn btn-add';
-        btn.innerHTML = `<i class="fa-solid fa-basket-shopping"></i> ${act.label || 'Add to basket'}`;
+        btn.innerHTML = `<i class="fa-solid fa-basket-shopping"></i> ${_safe(act.label || 'Add to basket')}`;
         btn.onclick = () => _executeDebateAction(act, btn);
       } else if (act.type === 'replace') {
         btn.className = 'debate-action-btn btn-replace';
-        btn.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> ${act.label || 'Replace'}`;
+        btn.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> ${_safe(act.label || 'Replace')}`;
         btn.onclick = () => _executeDebateAction(act, btn);
       }
       wrap.appendChild(btn);
@@ -3036,7 +3140,7 @@ async function sendBodyCoachMessage() {
   const msg   = input?.value?.trim();
   if (!msg) return;
 
-  if (!S.settings.groqKey) {
+  if (!_hasAi()) {
     toast('Enter your Groq API key in Settings to use the Coach', 'error');
     return;
   }
@@ -3347,14 +3451,14 @@ async function loadNewsTrends() {
       </div>
       ${trends.map(t => `
         <div style="display:flex;gap:6px;align-items:flex-start;margin-bottom:6px;cursor:pointer"
-             title="${t.summary || ''}" onclick="this.querySelector('.trend-summary').classList.toggle('hidden')">
+             title="${_safe(t.summary || '')}" onclick="this.querySelector('.trend-summary').classList.toggle('hidden')">
           <span style="flex-shrink:0;background:${colors[t.type]||'#6366f1'}20;color:${colors[t.type]||'#6366f1'};
                        border-radius:4px;padding:2px 6px;font-size:.6rem;font-weight:700;white-space:nowrap">
-            <i class="fa-solid ${icons[t.type]||'fa-circle'}" style="margin-right:3px"></i>${t.type}
+            <i class="fa-solid ${icons[t.type]||'fa-circle'}" style="margin-right:3px"></i>${_safe(t.type)}
           </span>
           <div style="font-size:.72rem;line-height:1.3">
-            <div style="font-weight:600">${t.topic}</div>
-            <div class="trend-summary hidden text-muted" style="font-size:.67rem;margin-top:2px">${t.summary||''}</div>
+            <div style="font-weight:600">${_safe(t.topic)}</div>
+            <div class="trend-summary hidden text-muted" style="font-size:.67rem;margin-top:2px">${_safe(t.summary||'')}</div>
           </div>
         </div>`).join('')}
     `;
@@ -3365,7 +3469,7 @@ async function queryNews() {
   const input  = document.getElementById('news-query-input');
   const question = input?.value?.trim();
   if (!question) return;
-  if (!S.settings.groqKey) { toast('Set your Groq API key in Settings first', 'error'); return; }
+  if (!_hasAi()) { toast('Set your Groq API key in Settings first', 'error'); return; }
 
   const btn       = document.getElementById('btn-news-query');
   const answerBox = document.getElementById('news-query-answer');
@@ -3392,8 +3496,8 @@ async function queryNews() {
         sourcesEl.innerHTML = `<div style="font-size:.68rem;font-weight:600;color:var(--text-light);margin-bottom:4px">Sources ${criticBadge}</div>` +
           (res.sources?.length ? res.sources.map(s => `
             <div style="font-size:.7rem;margin-bottom:3px">
-              ${s.url ? `<a href="${s.url}" target="_blank" style="color:var(--primary)">${s.title || s.source}</a>` : `<span>${s.title || s.source}</span>`}
-              <span class="text-muted" style="margin-left:4px">[${s.source}]</span>
+              ${s.url ? `<a href="${_url(s.url)}" target="_blank" rel="noopener" style="color:var(--primary)">${_safe(s.title || s.source)}</a>` : `<span>${_safe(s.title || s.source)}</span>`}
+              <span class="text-muted" style="margin-left:4px">[${_safe(s.source)}]</span>
             </div>`).join('') : '');
       }
     } else {
@@ -3436,12 +3540,12 @@ function renderChatMessages() {
   }
   c.innerHTML = S.chat.map(m => {
     const isUser = m.role === 'user';
-    let content = m.content.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
+    let content = _safe(m.content).replace(/\n/g, '<br>');
     let extra = '';
     if (m.basket_items?.length) {
       extra = `<div class="basket-offer" style="margin-top:8px"><strong>${m.basket_items.length} item(s) to add:</strong><br>` +
-        m.basket_items.map(b => `${b.name} — &euro;${(b.price||0).toFixed(2)}`).join('<br>') +
-        `<br><button class="btn-primary btn-sm mt-1" onclick='chatAddToBasket(${JSON.stringify(m.basket_items).replace(/'/g,"&#39;")})'>Add to Basket</button></div>`;
+        m.basket_items.map(b => `${_safe(b.name)} — &euro;${(b.price||0).toFixed(2)}`).join('<br>') +
+        `<br><button class="btn-primary btn-sm mt-1" onclick="chatAddToBasket(${_safe(JSON.stringify(m.basket_items))})">Add to Basket</button></div>`;
     }
     const bubbleClass = isUser ? 'user-bubble' : (_isActionMsg(m.content) ? 'action-bubble' : 'ai-bubble');
     return `<div class="chat-msg ${m.role}">
@@ -3459,7 +3563,7 @@ async function sendChatMessage() {
   const input = document.getElementById('chat-input');
   const msg = input?.value?.trim();
   if (!msg) return;
-  if (!S.settings.groqKey) {
+  if (!_hasAi()) {
     toast('Set your Groq API key in Settings', 'error'); return;
   }
 
@@ -3521,13 +3625,14 @@ function saveSettings() {
 
 // ── Init ─────────────────────────────────────────────────────────────────────
 async function init() {
-  // Load config — also pre-fills the Groq key if set server-side via .env
+  // Earlier versions copied the server's key into this browser. Drop that copy once.
+  if (!S.settings.serverKeyCleared) {
+    delete S.settings.groqKey;
+    S.settings.serverKeyCleared = true;
+    save('settings');
+  }
   try {
     S.config = await api.get('/api/config');
-    if (S.config.groq_key && !S.settings.groqKey) {
-      S.settings.groqKey = S.config.groq_key;
-      save('settings');
-    }
     // Store server key availability for UI hints
     S._serverKeysAvailable = S.config.server_keys_available || 0;
     S._serverKeysTotal     = S.config.server_keys_total || 0;

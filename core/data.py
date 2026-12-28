@@ -1,9 +1,12 @@
+import html
 import os
 import re
 import json
 import random as _random
 import time as _time
 from datetime import datetime
+from functools import lru_cache
+from itertools import zip_longest
 
 import numpy as np
 import pandas as pd
@@ -27,7 +30,11 @@ _MERC_HEADS    = {
 }
 _DATA_DIR      = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 _CACHE_FILE    = "mercadona_cache.csv"   # persistent weekly cache
-_CACHE_MAX_AGE = 365                      # days – use file cache aggressively; only re-fetch if >1 year old
+_CACHE_MAX_AGE = 365                      # days. A live fetch takes a few minutes, so refresh on purpose: python -m core.data
+
+# Mercadona size format → (unit used by the shopping list, how many of them)
+_PACK_UNITS = {"kg": ("g", 1000), "g": ("g", 1), "l": ("ml", 1000), "cl": ("ml", 10),
+               "ml": ("ml", 1), "ud": ("unit", 1), "dz": ("unit", 12)}
 
 
 def _cache_path():
@@ -40,6 +47,13 @@ def _cache_is_stale():
         return True
     age = datetime.now() - datetime.fromtimestamp(os.path.getmtime(p))
     return age.days >= _CACHE_MAX_AGE
+
+
+def _pack(price_instructions):
+    """What one pack holds, e.g. "500 g", "1000 ml" or "12 unit". Empty when Mercadona does not say."""
+    unit, factor = _PACK_UNITS.get(str(price_instructions.get("size_format") or "").lower(), ("", 0))
+    size = float(price_instructions.get("unit_size") or 0) * factor
+    return f"{round(size, 1):g} {unit}" if size else ""
 
 
 def _extract_products(cat_data, cat_name=""):
@@ -55,6 +69,7 @@ def _extract_products(cat_data, cat_name=""):
                 "name":     p.get("display_name", ""),
                 "price":    float(price),
                 "unit":     pi.get("reference_format", "unit"),
+                "pack":     _pack(pi),
                 "category": cat_name,
                 "url":      p.get("share_url", f"https://tienda.mercadona.es/product/{p.get('id')}/"),
             })
@@ -64,22 +79,24 @@ def _extract_products(cat_data, cat_name=""):
 
 
 @cache_data(ttl=604800)
-def load_mercadona_db(lang="en", wh="bcn1"):
+def load_mercadona_db():
     """
     Returns the full Mercadona catalogue in English.
     Strategy:
-      1. If the on-disk cache is <7 days old, load it (fast).
-      2. Otherwise fetch live from the Mercadona API and save a fresh cache.
+      1. Load the catalogue saved in data/ (fast) unless it is over a year old.
+      2. Otherwise fetch it live from the Mercadona API and save it.
       3. If the API fails, fall back to whatever cache/CSV exists.
-    The @st.cache_data TTL avoids redundant file reads within a session.
     """
-    # 1. Fresh file cache → return immediately
     if not _cache_is_stale():
         try:
-            return pd.read_csv(_cache_path())
+            return pd.read_csv(_cache_path(), keep_default_na=False, na_values={"price": [""]})
         except Exception:
             pass
+    return refresh_mercadona_db()
 
+
+def refresh_mercadona_db(lang="en", wh="bcn1"):
+    """Fetch the catalogue live and save it. Falls back to the saved copy."""
     # 2. Fetch live
     params = {"lang": lang, "wh": wh}
     try:
@@ -106,8 +123,8 @@ def load_mercadona_db(lang="en", wh="bcn1"):
                     continue
 
         if all_rows:
-            df = pd.DataFrame(all_rows)
-            df.to_csv(_cache_path(), index=False)   # persist for next week
+            df = pd.DataFrame(all_rows).drop_duplicates("id")
+            df.to_csv(_cache_path(), index=False)   # used until the next refresh
             return df
 
     except Exception as exc:
@@ -124,6 +141,45 @@ def load_mercadona_db(lang="en", wh="bcn1"):
     return pd.DataFrame(columns=["id", "name", "price", "unit", "category", "url"])
 
 
+_R_ITEM = re.compile(r'"((?:[^"\\]|\\.)*)"|\bNA\b')
+
+
+def _parse_r_vector(s):
+    """Parse the dataset's R lists: c("1/2", NA, "2") → ["1/2", "", "2"]."""
+    if not isinstance(s, str) or not s.strip() or s.strip() == "character(0)":
+        return []
+    items = [m.group(1) or "" for m in _R_ITEM.finditer(s)]
+    return items or [s.strip()]
+
+
+def _ingredient_pairs(parts, quantities, recipe_name=""):
+    """Pair each ingredient with its own amount, then drop the entries that are not ingredients."""
+    pairs = zip_longest(_parse_r_vector(parts), _parse_r_vector(quantities), fillvalue="")
+    skip = ("", "nan", str(recipe_name).lower().strip())
+    return [(q.strip(), p.strip()) for p, q in pairs if p.strip().lower() not in skip]
+
+
+def _plain(snippet):
+    """Turn Mercadona's HTML snippets into text, without its internal codes ("x99", "gb")."""
+    text = re.sub(r"((Puede c|C)ont(iene|ener) )?<strong>\w{1,3}</strong>\.?\s*", "", snippet or "")
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).replace("Ingredientes:", "", 1).strip()
+
+
+@lru_cache(maxsize=2000)
+def load_product_details(product_id):
+    """Barcode, ingredients and allergens of one Mercadona product. Text is in Spanish."""
+    r = requests.get(f"https://tienda.mercadona.es/api/products/{product_id}/",
+                     params={"lang": "en", "wh": "bcn1"}, headers=_MERC_HEADS, timeout=10)
+    r.raise_for_status()
+    product = r.json()
+    info = product.get("nutrition_information") or {}
+    return {
+        "ean":         product.get("ean") or "",
+        "ingredients": _plain(info.get("ingredients")),
+        "allergens":   _plain(info.get("allergens")),
+    }
+
+
 @cache_data
 def load_recipe_data():
     # Prefer the unit-enriched version; fall back to the original
@@ -133,7 +189,6 @@ def load_recipe_data():
     prices_path = os.path.join(_DATA_DIR, "ingredient_prices_synthetic.csv")
 
     price_map = {}
-    url_map = {}
 
     try:
         try:
@@ -144,9 +199,6 @@ def load_recipe_data():
                 matches = m_df[m_df['name'].str.contains(eng_key, case=False, na=False)]
                 if not matches.empty:
                     avg_p = matches['price'].mean()
-                    product_url = matches.iloc[0]['url'] if 'url' in matches.columns else ""
-                    if not product_url and 'id' in matches.columns:
-                        product_url = f"https://tienda.mercadona.es/product/{matches.iloc[0]['id']}/"
                     if any(x in eng_key for x in ['chicken', 'beef', 'pork', 'rice', 'pasta', 'beans', 'lentils', 'flour', 'sugar']):
                         avg_p = avg_p / 4.0
                     elif 'egg' in eng_key:
@@ -154,12 +206,6 @@ def load_recipe_data():
                     elif 'milk' in eng_key:
                         avg_p = avg_p / 4.0
                     price_map[eng_key] = avg_p
-                    url_map[eng_key] = {
-                        'url': product_url,
-                        'price': avg_p,
-                        'original_price': matches['price'].mean(),
-                        'image': matches.iloc[0]['thumbnail'] if 'thumbnail' in matches.columns else "",
-                    }
         except Exception as e:
             print(f"Error processing Mercadona prices: {e}")
 
@@ -203,6 +249,11 @@ def load_recipe_data():
             'FatContent': 'fat',
         }, inplace=True)
 
+        # The dataset stores text as HTML ("Salt &amp; Pepper")
+        for col in ('name', 'Keywords', 'RecipeCategory', 'RecipeIngredientParts'):
+            if col in df.columns:
+                df[col] = df[col].map(html.unescape, na_action='ignore')
+
         if 'AggregatedRating' not in df.columns:
             df['AggregatedRating'] = 0.0
         else:
@@ -220,7 +271,7 @@ def load_recipe_data():
                 m_match = re.search(r'(\d+)M', duration_str)
                 if m_match:
                     minutes = int(m_match.group(1))
-                return (hours * 60) + minutes
+                return (hours * 60) + minutes or 30   # the dataset uses 0 for "not given"
             except Exception:
                 return 30
 
@@ -232,30 +283,11 @@ def load_recipe_data():
             df['prep_time'] = 30
 
         def process_ingredients_and_cost(row):
-            def parse_r_vector(s):
-                if not isinstance(s, str):
-                    return []
-                s = s.strip()
-                if s.startswith('c(') and s.endswith(')'):
-                    s = s[2:-1]
-                return [x.strip().strip('"') for x in s.split('",')]
-
-            parts, quants = [], []
-            try:
-                parts = parse_r_vector(row['RecipeIngredientParts'])
-                quants = parse_r_vector(row['RecipeIngredientQuantities'])
-            except Exception:
-                pass
-
-            # Strip ingredient names that are clearly wrong (match the recipe name itself)
-            recipe_name_lower = str(row.get('name', '')).lower()
-            parts  = [p for p in parts  if p.lower().strip() not in ('', 'nan') and p.lower().strip() != recipe_name_lower]
-            quants = quants[:len(parts)]  # keep quants aligned after filtering
-
+            pairs = _ingredient_pairs(row.get('RecipeIngredientParts'),
+                                      row.get('RecipeIngredientQuantities'), row.get('name', ''))
             combined_list, detailed_items = [], []
             total_cost = 0.0
-            for i, p_name in enumerate(parts):
-                q_val = quants[i] if i < len(quants) else ""
+            for q_val, p_name in pairs:
                 combined_list.append(f"{q_val} {p_name}".strip())
                 detailed_items.append({"q": q_val, "i": p_name})
                 p_lower = p_name.lower().strip()
@@ -268,7 +300,7 @@ def load_recipe_data():
                 total_cost += item_price
 
             if total_cost < 2.50:
-                total_cost = 2.50 + (len(parts) * 0.15)
+                total_cost = 2.50 + (len(pairs) * 0.15)
 
             ingredients_display = ", ".join(combined_list) if combined_list else "Assorted Ingredients"
             return pd.Series([ingredients_display, json.dumps(detailed_items), total_cost])
@@ -277,20 +309,14 @@ def load_recipe_data():
         df['ingredients'] = result_df[0]
         df['ingredients_json'] = result_df[1]
         df['cost'] = result_df[2]
-        df.attrs['url_map'] = url_map
 
         for col, default in [('calories', 500), ('protein', 20), ('carbs', 50), ('fat', 20), ('cost', 8.0)]:
             df[col] = pd.to_numeric(df[col], errors='coerce').fillna(default).astype(float)
 
-        # Normalize macros to per-serving values
-        servings_col = 'RecipeServings' if 'RecipeServings' in df.columns else None
-        if servings_col:
-            servings = pd.to_numeric(df[servings_col], errors='coerce').fillna(4).clip(lower=1, upper=20)
-        else:
-            servings = pd.Series(4.0, index=df.index)
-        for col in ['calories', 'protein', 'carbs', 'fat']:
-            if col in df.columns:
-                df[col] = df[col] / servings
+        # The dataset's nutrition values are already per serving. The cost is for the whole
+        # recipe, so bring it to one serving as well (4 when the dataset leaves it empty).
+        servings = pd.to_numeric(df.get('RecipeServings', pd.Series(4.0, index=df.index)), errors='coerce')
+        df['cost'] = df['cost'] / servings.fillna(4).clip(lower=1)
 
         # Drop rows with clearly implausible per-serving macro values (bad data in source CSV)
         if 'protein' in df.columns:
@@ -340,3 +366,7 @@ def load_recipe_data():
             "AggregatedRating": 0.0,
         })
     return pd.DataFrame(recipes)
+
+
+if __name__ == "__main__":
+    print(f"Saved {len(refresh_mercadona_db())} products to {_cache_path()}")

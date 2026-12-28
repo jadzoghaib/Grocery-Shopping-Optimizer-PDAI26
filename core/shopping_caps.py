@@ -23,6 +23,9 @@ Cap table
 """
 from __future__ import annotations
 
+import math
+import re
+
 # ── Category keyword sets ─────────────────────────────────────────────────────
 # Checks are applied in order; the FIRST match wins.
 # Keep herb/spice keywords BEFORE produce keywords so that "black pepper"
@@ -103,42 +106,35 @@ _STAPLE_KEYWORDS: tuple[str, ...] = (
 
 # ── Public helper ─────────────────────────────────────────────────────────────
 
-def get_pack_cap(ingredient_name: str) -> int:
+def _names_one_of(name: str, keywords: tuple[str, ...]) -> bool:
+    """Whole words only, singular or plural: "sage" must not match "sausage"."""
+    return re.search(r"\b(?:" + "|".join(map(re.escape, keywords)) + r")(?:s|es)?\b", name) is not None
+
+
+def get_pack_cap(ingredient_name: str, people: int = 1) -> int:
     """Return the maximum packs to buy for this ingredient.
 
-    Checks are ordered from most-restrictive to least; the first matching
-    category wins.
+    The table is for one person. Jars and condiments last long, so their cap
+    grows once per four people; everything else grows with each person.
+    The first matching category wins.
     """
     name = (ingredient_name or "").lower().strip()
+    people = max(1, int(people or 1))
 
-    for kw in _HERB_SPICE_KEYWORDS:
-        if kw in name:
-            return 2
+    if _names_one_of(name, _HERB_SPICE_KEYWORDS + _CONDIMENT_KEYWORDS):
+        return 2 * math.ceil(people / 4)
 
-    for kw in _CONDIMENT_KEYWORDS:
-        if kw in name:
-            return 2
+    for keywords, cap in ((_EGG_KEYWORDS, 2), (_DAIRY_KEYWORDS, 3), (_MEAT_FISH_KEYWORDS, 4),
+                          (_PRODUCE_KEYWORDS, 4), (_STAPLE_KEYWORDS, 6)):
+        if _names_one_of(name, keywords):
+            return cap * people
 
-    for kw in _EGG_KEYWORDS:
-        # Only match if the whole word appears (avoid matching "eggplant")
-        import re
-        if re.search(rf"\b{re.escape(kw)}\b", name):
-            return 2
+    return 5 * people  # default
 
-    for kw in _DAIRY_KEYWORDS:
-        if kw in name:
-            return 3
 
-    for kw in _MEAT_FISH_KEYWORDS:
-        if kw in name:
-            return 4
-
-    for kw in _PRODUCE_KEYWORDS:
-        if kw in name:
-            return 4
-
-    for kw in _STAPLE_KEYWORDS:
-        if kw in name:
-            return 6
-
-    return 5  # default
+def cap_packs(ingredient_name: str, packs: int, people: int = 1) -> tuple[int, str]:
+    """Apply the cap. Returns the packs to buy and, if it was cut, a note that says so."""
+    cap = get_pack_cap(ingredient_name, people)
+    if packs <= cap:
+        return packs, ""
+    return cap, f"Limited to {cap} packs; the amount needed would take {packs}."

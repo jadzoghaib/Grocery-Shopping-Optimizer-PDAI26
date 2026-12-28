@@ -6,8 +6,11 @@ Supports:
   - YouTube  : transcript via youtube-transcript-api, then LLM parsing
 """
 
+import ipaddress
 import json
 import re
+import socket
+from urllib.parse import urljoin, urlparse
 
 
 # ── Shared LLM call ───────────────────────────────────────────────────────────
@@ -132,6 +135,26 @@ def _recipe_from_jsonld(ld: dict) -> dict:
 
 # ── URL import ────────────────────────────────────────────────────────────────
 
+def _fetch_public_page(url: str, headers: dict):
+    """GET a page on the public internet. Refuses this server's own network, also after a redirect."""
+    import requests
+
+    for _ in range(5):
+        parts = urlparse(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("Only http and https links can be imported.")
+        for info in socket.getaddrinfo(parts.hostname, parts.port or 443):
+            ip = ipaddress.ip_address(info[4][0])
+            if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+                raise ValueError("This link does not point to a public website.")
+        resp = requests.get(url, headers=headers, timeout=12, allow_redirects=False)
+        if not resp.is_redirect:
+            resp.raise_for_status()
+            return resp
+        url = urljoin(url, resp.headers["Location"])
+    raise ValueError("The link redirects too many times.")
+
+
 def import_from_url(url: str, groq_client=None) -> dict:
     """
     Fetch a recipe from a web URL.
@@ -139,7 +162,6 @@ def import_from_url(url: str, groq_client=None) -> dict:
     category, calories, protein, carbs, fat, prep_time.
     Raises on failure.
     """
-    import requests
     from bs4 import BeautifulSoup
 
     headers = {
@@ -149,8 +171,7 @@ def import_from_url(url: str, groq_client=None) -> dict:
             "Chrome/120 Safari/537.36"
         )
     }
-    resp = requests.get(url, headers=headers, timeout=12)
-    resp.raise_for_status()
+    resp = _fetch_public_page(url, headers)
     soup = BeautifulSoup(resp.text, "html.parser")
 
     # 1. Try JSON-LD

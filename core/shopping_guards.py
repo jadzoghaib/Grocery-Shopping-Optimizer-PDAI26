@@ -92,7 +92,17 @@ def check_price_consistency(
     return False, f"price mismatch: {packs}×{unit_price}={expected:.2f} vs total={total_price:.2f} (Δ={diff:.2f})"
 
 
-_PACK_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(g|kg|ml|l|ud|unit|units)", re.IGNORECASE)
+_PACK_RE = re.compile(r"(\d+(?:[.,]\d+)*)\s*(kg|g|ml|l|ud|units|unit)\b", re.IGNORECASE)
+
+
+def _number(s: str) -> float:
+    """Read "1.5", "1,5" (Spanish decimals) and "1,500" (thousands)."""
+    if re.fullmatch(r"[1-9]\d{0,2}(,\d{3})+(\.\d+)?", s):
+        return float(s.replace(",", ""))
+    try:
+        return float(s.replace(",", "."))
+    except ValueError:
+        return 0.0
 
 
 def _parse_size(s: str) -> Tuple[float, str]:
@@ -105,7 +115,7 @@ def _parse_size(s: str) -> Tuple[float, str]:
     m = _PACK_RE.search(s)
     if not m:
         return 0.0, ""
-    val = float(m.group(1))
+    val = _number(m.group(1))
     unit_raw = m.group(2).lower()
     if unit_raw == "kg":
         return val * 1000.0, "g"

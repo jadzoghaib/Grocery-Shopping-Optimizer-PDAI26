@@ -3,13 +3,15 @@
 import asyncio
 import os
 import json
+import re
 import traceback
+import uuid
 
 # Load .env before anything else (no-op if the file doesn't exist)
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Header, Path, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
@@ -19,7 +21,7 @@ import uvicorn
 # NOTE: Heavy packages (Dash/Plotly, langgraph, sklearn) are imported lazily
 # so that uvicorn can bind its port before loading them (Render free-tier OOM fix).
 from core.config import CUISINE_MAP
-from core.data import load_recipe_data, load_mercadona_db
+from core.data import load_recipe_data, load_mercadona_db, load_product_details
 # core.optimizer (numpy+pulp) and core.shopping (langgraph) are imported lazily
 # inside the route handlers that need them — see _get_optimizer() / _get_shopping().
 from core.groq_client import groq_with_rotation, resolve_key, pool_status, make_groq_client
@@ -114,25 +116,25 @@ class MealPlanRequest(BaseModel):
 
 class ShoppingListRequest(BaseModel):
     items: list
-    groq_key: str
+    groq_key: str = ""
     people: int = 1
 
 
 class ChatRequest(BaseModel):
     message: str
     history: list = []
-    api_key: str
+    api_key: str = ""
 
 
 class NutritionChatRequest(BaseModel):
     message: str
     history: list = []
-    api_key: str
+    api_key: str = ""
 
 
 class FridgeRequest(BaseModel):
     ingredients: list[str]
-    api_key: str
+    api_key: str = ""
 
 
 class HistorySyncRequest(BaseModel):
@@ -172,7 +174,7 @@ class PackFeedbackRequest(BaseModel):
 
 class DebateRequest(BaseModel):
     items: list   # list of shopping-list row dicts
-    api_key: str
+    api_key: str = ""
 
 
 class DebateChatRequest(BaseModel):
@@ -180,7 +182,7 @@ class DebateChatRequest(BaseModel):
     message: str
     history: list = []  # [{role, agent, content}, ...]
     items: list = []    # shopping-list rows (for basket-scoped tools)
-    api_key: str
+    api_key: str = ""
 
 
 class BodyAnalyzeRequest(BaseModel):
@@ -204,7 +206,7 @@ class BodyCoachChatRequest(BaseModel):
 
 class NewsQueryRequest(BaseModel):
     question: str
-    api_key: str
+    api_key: str = ""
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -221,6 +223,17 @@ def _save_json(name: str, data):
     path = os.path.join(_DATA_DIR, name)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def _user_recipes() -> list[dict]:
+    """Recipes submitted through the site, without the fields that say who submitted them."""
+    return [{k: v for k, v in r.items() if k not in ("id", "owner")} for r in _load_json("user_recipes.json")]
+
+
+def _own_recipe(recipes: list[dict], recipe_id: str, visitor: str) -> int:
+    """Position of a recipe this visitor may change, or -1."""
+    return next((i for i, r in enumerate(recipes)
+                 if visitor and r.get("id") == recipe_id and r.get("owner") == visitor), -1)
 
 
 def _df_to_records(df):
@@ -250,8 +263,7 @@ async def get_config():
         "cuisine_map": CUISINE_MAP,
         "default_slots": ["Breakfast", "Lunch", "Snack", "Dinner"],
         "variability_options": ["Low", "Medium", "High"],
-        "groq_key": os.environ.get("GROQ_API_KEY", ""),
-        # Let the frontend know server-side keys are available
+        # Whether server-side keys exist. The keys themselves never leave the server.
         "server_keys_available": status["available"],
         "server_keys_total": status["total_keys"],
     }
@@ -293,7 +305,7 @@ async def memory_usage():
 
 
 @app.post("/api/meal-plan/generate")
-async def generate_meal_plan(req: MealPlanRequest):
+async def generate_meal_plan(req: MealPlanRequest, visitor: str = Header("", alias="X-Visitor")):
     try:
         import pandas as pd
 
@@ -304,7 +316,7 @@ async def generate_meal_plan(req: MealPlanRequest):
             """All blocking work: data load + DataFrame merge + ILP — runs in thread pool."""
             df = load_recipe_data()
             ratings = _load_json("rating_adjustments.json")
-            user_recipes = _load_json("user_recipes.json")
+            user_recipes = _user_recipes()
 
             if user_recipes:
                 udf = pd.DataFrame(user_recipes)
@@ -328,11 +340,13 @@ async def generate_meal_plan(req: MealPlanRequest):
             from core.optimizer import optimize_meal_plan  # lazy — numpy+pulp
             return optimize_meal_plan(
                 df,
-                target_calories=_req.calories * _req.people,
-                target_protein=_req.protein * _req.people,
-                target_carbs=_req.carbs * _req.people,
-                target_fat=_req.fat * _req.people,
-                max_budget=_req.budget * _req.days if _req.budget else None,
+                # The plan holds one serving per meal for each person, so the targets
+                # are per person and the daily budget is shared between them.
+                target_calories=_req.calories,
+                target_protein=_req.protein,
+                target_carbs=_req.carbs,
+                target_fat=_req.fat,
+                max_budget=_req.budget / max(1, _req.people) if _req.budget else None,
                 max_time=_req.max_time,
                 dislikes=_req.dislikes,
                 days=_req.days,
@@ -351,21 +365,18 @@ async def generate_meal_plan(req: MealPlanRequest):
             return {"ok": False, "error": message}
 
         records = _df_to_records(result)
-        # Compute nutrition summary
+        # Average day of the plan, per person
         totals = {"calories": 0, "protein": 0, "carbs": 0, "fat": 0, "cost": 0}
-        day_count = 0
-        for r in records:
-            if r.get("Day") == "Day 1":
-                for k in totals:
-                    totals[k] += float(r.get(k) or 0)
-                day_count += 1
+        day_count = len({r.get("Day") for r in records}) or 1
+        for k in totals:
+            totals[k] = sum(float(r.get(k) or 0) for r in records) / day_count
 
         # Cache for Dash dashboards
-        dash_cache.store("meal_plan", records)
+        dash_cache.store("meal_plan", records, visitor)
         dash_cache.store("plan_targets", {
             "calories": req.calories, "protein": req.protein,
             "carbs": req.carbs, "fat": req.fat, "budget": req.budget,
-        })
+        }, visitor)
 
         return {"ok": True, "meal_plan": records, "nutrition": totals}
 
@@ -381,7 +392,7 @@ async def meal_swap_suggestions(req: SwapSuggestRequest):
         import pandas as pd, json, os
 
         df = load_recipe_data()
-        user_recipes = _load_json("user_recipes.json")
+        user_recipes = _user_recipes()
         if user_recipes:
             udf = pd.DataFrame(user_recipes)
             for col in ["calories", "protein", "carbs", "fat", "cost", "prep_time"]:
@@ -432,7 +443,8 @@ async def meal_swap_suggestions(req: SwapSuggestRequest):
 
         keep_cols = ["name", "calories", "protein", "carbs", "fat", "cost",
                      "prep_time", "RecipeCategory", "AggregatedRating",
-                     "ingredients", "instructions", "source_url"]
+                     "ingredients", "ingredients_json", "RecipeServings", "RecipeId",
+                     "instructions", "source_url"]
         available = [c for c in keep_cols if c in filtered.columns]
         top = filtered.head(5)[available].fillna("").to_dict(orient="records")
         return {"ok": True, "suggestions": top}
@@ -448,7 +460,7 @@ async def search_recipes_by_name(q: str = Query("", alias="q")):
         import pandas as pd
 
         df = load_recipe_data()
-        user_recipes = _load_json("user_recipes.json")
+        user_recipes = _user_recipes()
         if user_recipes:
             udf = pd.DataFrame(user_recipes)
             if "AggregatedRating" not in udf.columns:
@@ -460,7 +472,7 @@ async def search_recipes_by_name(q: str = Query("", alias="q")):
         if not q.strip():
             return {"ok": True, "results": []}
 
-        mask = df["name"].fillna("").str.lower().str.contains(q.lower().strip(), na=False)
+        mask = df["name"].fillna("").str.lower().str.contains(q.lower().strip(), na=False, regex=False)
         matched = df[mask].copy()
         matched["_rating"] = pd.to_numeric(
             matched.get("AggregatedRating", matched.get("rating", 0)), errors="coerce"
@@ -469,7 +481,8 @@ async def search_recipes_by_name(q: str = Query("", alias="q")):
 
         keep_cols = ["name", "calories", "protein", "carbs", "fat", "cost",
                      "prep_time", "RecipeCategory", "AggregatedRating",
-                     "ingredients", "instructions", "source_url"]
+                     "ingredients", "ingredients_json", "RecipeServings", "RecipeId",
+                     "instructions", "source_url"]
         available = [c for c in keep_cols if c in matched.columns]
         results = matched.head(10)[available].fillna("").to_dict(orient="records")
         return {"ok": True, "results": results}
@@ -479,13 +492,13 @@ async def search_recipes_by_name(q: str = Query("", alias="q")):
 
 
 @app.post("/api/shopping-list/generate")
-async def generate_shopping_list(req: ShoppingListRequest):
+async def generate_shopping_list(req: ShoppingListRequest, visitor: str = Header("", alias="X-Visitor")):
     try:
         from core.shopping import optimize_shopping_list_groq  # lazy — langgraph
         client = make_groq_client(resolve_key(req.groq_key))
         result = optimize_shopping_list_groq(req.items, client, people_count=req.people)
         records = _df_to_records(result)
-        dash_cache.store("shopping", records)   # cache for Dash
+        dash_cache.store("shopping", records, visitor)   # cache for Dash
         return {"ok": True, "shopping_list": records}
     except Exception as e:
         traceback.print_exc()
@@ -511,6 +524,15 @@ async def search_mercadona(q: str = Query(...), top_k: int = Query(10)):
         return {"ok": False, "error": str(e)}
 
 
+@app.get("/api/product/{product_id}")
+def get_product(product_id: str = Path(pattern=r"^\d+(\.\d+)?$")):
+    """Details for the basket's product card. Mercadona's API does not accept calls from the browser."""
+    try:
+        return {"ok": True, **load_product_details(product_id)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
     try:
@@ -527,9 +549,9 @@ async def chat(req: ChatRequest):
 
 
 @app.post("/api/history/sync")
-async def sync_history(req: HistorySyncRequest):
+async def sync_history(req: HistorySyncRequest, visitor: str = Header("", alias="X-Visitor")):
     """Receive history from frontend localStorage and cache it for Dash dashboards."""
-    dash_cache.store("history", req.history)
+    dash_cache.store("history", req.history, visitor)
     return {"ok": True}
 
 
@@ -559,8 +581,11 @@ async def nutrition_chat(req: NutritionChatRequest):
 
 
 @app.get("/api/recipes/user")
-async def get_user_recipes():
-    return {"recipes": _load_json("user_recipes.json")}
+async def get_user_recipes(visitor: str = Header("", alias="X-Visitor")):
+    return {"recipes": [
+        {**{k: v for k, v in r.items() if k != "owner"}, "mine": bool(visitor) and r.get("owner") == visitor}
+        for r in _load_json("user_recipes.json")
+    ]}
 
 
 class RecipeImportRequest(BaseModel):
@@ -614,29 +639,35 @@ async def import_recipe_youtube(req: RecipeImportRequest):
 
 
 @app.post("/api/recipes/submit")
-async def submit_recipe(recipe: RecipeSubmit):
+async def submit_recipe(recipe: RecipeSubmit, visitor: str = Header("", alias="X-Visitor")):
     recipes = _load_json("user_recipes.json")
-    recipes.append(recipe.model_dump())
+    recipes.append({**recipe.model_dump(), "id": uuid.uuid4().hex, "owner": visitor})
     _save_json("user_recipes.json", recipes)
     return {"ok": True, "count": len(recipes)}
 
 
-@app.put("/api/recipes/user/{idx}")
-async def update_user_recipe(idx: int, recipe: RecipeSubmit):
+# There are no accounts, so only the browser that submitted a recipe can change it.
+_NOT_YOURS = "Only the browser that added this recipe can change it."
+
+
+@app.put("/api/recipes/user/{recipe_id}")
+async def update_user_recipe(recipe_id: str, recipe: RecipeSubmit, visitor: str = Header("", alias="X-Visitor")):
     recipes = _load_json("user_recipes.json")
-    if idx < 0 or idx >= len(recipes):
-        return {"ok": False, "error": "Recipe not found"}
-    recipes[idx] = recipe.model_dump()
+    i = _own_recipe(recipes, recipe_id, visitor)
+    if i < 0:
+        return {"ok": False, "error": _NOT_YOURS}
+    recipes[i] = {**recipe.model_dump(), "id": recipe_id, "owner": visitor}
     _save_json("user_recipes.json", recipes)
     return {"ok": True}
 
 
-@app.delete("/api/recipes/user/{idx}")
-async def delete_user_recipe(idx: int):
+@app.delete("/api/recipes/user/{recipe_id}")
+async def delete_user_recipe(recipe_id: str, visitor: str = Header("", alias="X-Visitor")):
     recipes = _load_json("user_recipes.json")
-    if idx < 0 or idx >= len(recipes):
-        return {"ok": False, "error": "Recipe not found"}
-    recipes.pop(idx)
+    i = _own_recipe(recipes, recipe_id, visitor)
+    if i < 0:
+        return {"ok": False, "error": _NOT_YOURS}
+    recipes.pop(i)
     _save_json("user_recipes.json", recipes)
     return {"ok": True, "count": len(recipes)}
 
@@ -659,34 +690,45 @@ async def update_rating(req: RatingUpdate):
     return {"ok": True, "new_value": new_val}
 
 
-@app.get("/api/calendar/export")
-async def export_calendar(plan_json: str = Query(...)):
-    """Generate an ICS file from a meal plan JSON string."""
-    from datetime import datetime, timedelta
-    meals = json.loads(plan_json)
+class CalendarRequest(BaseModel):
+    meal_plan: list[dict]
+
+
+def _ics_line(name: str, text: str) -> str:
+    """One calendar property: special characters escaped, long lines folded (RFC 5545)."""
+    text = str(text).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+    line = f"{name}:" + " ".join(text.split())
+    return "\r\n ".join(line[i:i + 60] for i in range(0, len(line), 60))
+
+
+@app.post("/api/calendar/export")
+async def export_calendar(req: CalendarRequest):
+    """Generate an ICS file from a meal plan."""
+    from datetime import datetime, timedelta, timezone
     now = datetime.now()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR", "VERSION:2.0",
         "PRODID:-//GroceryOptimizer//EN", "CALSCALE:GREGORIAN",
     ]
-    meal_hours = {"Breakfast": 8, "Lunch": 13, "Snack": 16, "Dinner": 20}
-    for m in meals:
-        day_num = int(str(m.get("Day", "Day 1")).replace("Day ", "")) - 1
-        slot = m.get("Meal", "Lunch")
-        hour = meal_hours.get(slot, 12)
-        dt = now + timedelta(days=day_num)
-        dt = dt.replace(hour=hour, minute=0, second=0)
-        name = m.get("name", "Meal")
-        cals = m.get("calories", "")
+    meal_hours = {"Breakfast": 8, "Lunch": 13, "Snack": 16, "Dinner": 20, "Dessert": 21}
+    for m in req.meal_plan:
+        day = re.search(r"\d+", str(m.get("Day", "")))
+        slot = m.get("Meal") or "Lunch"
+        dt = (now + timedelta(days=int(day.group()) - 1 if day else 0)).replace(
+            hour=meal_hours.get(slot, 12), minute=0, second=0)
+        name = m.get("name") or "Meal"
         lines += [
             "BEGIN:VEVENT",
+            f"UID:{uuid.uuid4()}@groceryai",
+            f"DTSTAMP:{stamp}",
             f"DTSTART:{dt.strftime('%Y%m%dT%H%M%S')}",
             f"DTEND:{(dt + timedelta(hours=1)).strftime('%Y%m%dT%H%M%S')}",
-            f"SUMMARY:{slot}: {name}",
-            f"DESCRIPTION:{name} — {cals} kcal",
+            _ics_line("SUMMARY", f"{slot}: {name}"),
+            _ics_line("DESCRIPTION", f"{name}, {round(float(m.get('calories') or 0))} kcal"),
             "END:VEVENT",
         ]
-    lines.append("END:VCALENDAR")
+    lines += ["END:VCALENDAR", ""]
     return Response(
         content="\r\n".join(lines),
         media_type="text/calendar",
@@ -760,7 +802,7 @@ async def body_estimate_nutrients(req: BodyEstimateNutrientsRequest):
     """
     try:
         api_key = resolve_key(req.api_key)
-        meal_plan = req.meal_plan or (dash_cache.fetch("meal_plan") or [])
+        meal_plan = req.meal_plan
 
         def _run():
             return estimate_extended_nutrients(meal_plan, api_key)
@@ -801,8 +843,7 @@ async def body_coach_chat_endpoint(req: BodyCoachChatRequest):
 async def body_analyze(req: BodyAnalyzeRequest):
     """Cross-reference meal plan with USDA micronutrient data and return gaps."""
     try:
-        # Use cached meal plan from Dash cache if request doesn't include one
-        meal_plan = req.meal_plan or (dash_cache.fetch("meal_plan") or [])
+        meal_plan = req.meal_plan
         nutrient_data = analyze_nutrients(meal_plan, req.measurements)
         supplements = get_supplement_gaps(nutrient_data, req.measurements)
         return {
