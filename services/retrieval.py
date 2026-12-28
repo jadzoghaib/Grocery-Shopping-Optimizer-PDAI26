@@ -6,6 +6,7 @@ Sources:
   3. YouTube video search (youtubesearchpython, keyworded)
   4. Web search (DuckDuckGo, skipped for pure price/stock queries)
 """
+import re
 from core.cache import cache_data
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -34,20 +35,22 @@ def _recipe_index():
         return pd.DataFrame(), None, None
 
 
-_MACRO_KEYWORDS = {
-    "protein":  ["protein", "high protein", "most protein"],
-    "calories": ["calorie", "calories", "high calorie", "most calories", "highest calorie"],
-    "carbs":    ["carb", "carbs", "high carb", "most carbs"],
-    "fat":      ["fat", "high fat", "most fat"],
-}
+_MACRO_WORDS = {"protein": "protein", "calories": r"calories?|kcal", "carbs": r"carbs?|carbohydrates?", "fat": "fat"}
+_LOW_WORDS   = r"(?:low|lower|lowest|less|least|few|fewer|fewest|reduced|light|minimal|little)"
 
 
 def _detect_macro_sort(query: str):
-    """Return column name to sort by if query asks for top-N by macro, else None."""
+    """Return (column, ascending) if the query asks for recipes by macro, else None.
+
+    "high protein" → ("protein", False), "low fat" and "fat-free" → ("fat", True)
+    """
     q = query.lower()
-    for col, keywords in _MACRO_KEYWORDS.items():
-        if any(kw in q for kw in keywords):
-            return col
+    for col, word in _MACRO_WORDS.items():
+        if re.search(rf"\b{_LOW_WORDS}(?:\s+(?:in|on))?[\s-]+(?:{word})\b|\b(?:{word})[\s-]+free\b", q):
+            return col, True
+    for col, word in _MACRO_WORDS.items():
+        if re.search(rf"\b(?:{word})\b", q):
+            return col, False
     return None
 
 
@@ -73,9 +76,11 @@ def retrieve_recipes(query: str, top_k: int = 5, min_score: float = 0.12) -> str
     if df.empty or vec is None:
         return ""
 
-    macro_col = _detect_macro_sort(query)
-    if macro_col and macro_col in df.columns:
-        top_rows = df.nlargest(top_k, macro_col)
+    macro = _detect_macro_sort(query)
+    if macro and macro[0] in df.columns:
+        # Under 100 kcal it is a drink, a sauce or missing data rather than a meal.
+        meals = df[df['calories'] >= 100] if macro[1] else df
+        top_rows = meals.sort_values(macro[0], ascending=macro[1], kind="stable").head(top_k)
     else:
         scores  = cosine_similarity(vec.transform([query]), mat).flatten()
         top_idx = scores.argsort()[::-1][:top_k]
@@ -153,7 +158,7 @@ def _parse_ingredient_names(raw: str) -> list:
 
 def search_web(query: str, max_results: int = 3) -> str:
     try:
-        from duckduckgo_search import DDGS
+        from ddgs import DDGS
         with DDGS() as ddgs:
             results = list(ddgs.text(query, max_results=max_results))
         lines = [

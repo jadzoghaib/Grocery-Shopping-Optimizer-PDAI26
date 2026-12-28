@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from fractions import Fraction
 import time
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -544,10 +545,33 @@ _DEFAULT_PORTIONS: dict[str, float] = {
     "lemon": 60, "avocado": 70, "berries": 80,
     # fats / condiments
     "olive oil": 13, "oil": 13,
-    "salt": 2, "pepper": 1,
+    "salt": 2, "black pepper": 1, "white pepper": 1,
     # fallback
     "_default": 100,
 }
+
+
+_FRACTIONS = {"½": "1/2", "¼": "1/4", "¾": "3/4", "⅓": "1/3", "⅔": "2/3",
+              "⅛": "1/8", "⅜": "3/8", "⅝": "5/8", "⅞": "7/8"}
+
+
+def _parse_amount(text: str) -> float:
+    """"1 1/2" → 1.5, "1½" → 1.5, "1 -2" → 2 (upper end of a range)."""
+    for sign, plain in _FRACTIONS.items():
+        text = text.replace(sign, f" {plain}")
+    text = ([p for p in text.split("-") if p.strip()] or ["1"])[-1]
+    try:
+        return float(sum(Fraction(p) for p in text.split()))
+    except (ValueError, ZeroDivisionError):
+        return 1.0
+
+
+def _servings(meal: dict) -> float:
+    """How many servings the recipe's amounts are for. The plan uses one of them."""
+    try:
+        return max(1.0, float(meal.get("RecipeServings") or (4 if meal.get("RecipeId") else 1)))
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def _parse_ingredient(raw: str) -> tuple[str, float]:
@@ -565,47 +589,20 @@ def _parse_ingredient(raw: str) -> tuple[str, float]:
     # Remove parenthetical notes like "(chopped)" or "(optional)"
     s = re.sub(r"\(.*?\)", "", s).strip()
 
-    # Pattern: optional number(s) + optional unit + food name
-    # Handles: "2 cups", "1/2 cup", "1.5 oz", "½ tsp", etc.
-    m = re.match(
-        r"^([\d/.\s½¼¾⅓⅔⅛⅜⅝⅞]+)\s*"    # quantity (group 1)
-        r"([a-z]+\.?)?\s*"               # unit (group 2, optional)
-        r"(.+)$",                         # food name (group 3)
-        s,
-    )
+    # "2 cups rice", "1/2 cup onion", "1.5 oz salmon", "½ tsp salt", "3 eggs"
+    m = re.match(r"^([\d/.\s½¼¾⅓⅔⅛⅜⅝⅞-]*[\d½¼¾⅓⅔⅛⅜⅝⅞])\s*(?:([a-z]+)\.?\s+)?(.+)$", s)
+    qty, food_raw = 1.0, s
     if m:
-        qty_str  = m.group(1).strip()
-        unit_str = (m.group(2) or "").strip().rstrip(".")
-        food_raw = (m.group(3) or "").strip()
-
-        # Parse quantity, handle fractions
-        qty_str = (qty_str
-                   .replace("½", "0.5").replace("¼", "0.25")
-                   .replace("¾", "0.75").replace("⅓", "0.333")
-                   .replace("⅔", "0.667").replace("⅛", "0.125"))
-        try:
-            # e.g. "1 1/2" → 1.5,  "3/4" → 0.75
-            parts = qty_str.split()
-            qty = sum(eval(p) for p in parts)  # noqa: S307  (safe: only digits / /)
-        except Exception:
-            qty = 1.0
-
-        if unit_str and unit_str in _UNIT_TO_G:
-            return food_raw, qty * _UNIT_TO_G[unit_str]
-
-        # unit not recognised → treat as part of food name
-        food_raw = f"{unit_str} {food_raw}".strip() if unit_str else food_raw
-
-    else:
-        # No leading number — entire string is the food name
-        food_raw = s
-        qty = 1.0
+        qty = _parse_amount(m.group(1))
+        unit, food_raw = m.group(2) or "", m.group(3).strip()
+        if unit in _UNIT_TO_G:
+            return food_raw, qty * _UNIT_TO_G[unit]
+        food_raw = f"{unit} {food_raw}".strip()   # not a unit: "2 chicken breasts"
 
     # Look up default portion for this food
-    for key, grams in _DEFAULT_PORTIONS.items():
-        if key != "_default" and key in food_raw:
-            return food_raw, float(grams)
-    return food_raw, float(_DEFAULT_PORTIONS["_default"])
+    keys = [k for k in _DEFAULT_PORTIONS if re.search(rf"\b{k}(?:s|es)?\b", food_raw)]
+    portion = _DEFAULT_PORTIONS[max(keys, key=len) if keys else "_default"]
+    return food_raw, qty * float(portion)
 
 
 def _usda_lookup(food_name: str) -> dict[str, float] | None:
@@ -641,16 +638,15 @@ def _usda_lookup(food_name: str) -> dict[str, float] | None:
 
         # Build nutrient_id → value map from the best-ranked result
         best = foods[0]
-        id_to_val: dict[int, float] = {
-            n["nutrientId"]: float(n.get("value") or 0)
-            for n in best.get("foodNutrients", [])
-            if n.get("value") is not None
-        }
+        by_id = {n["nutrientId"]: n for n in best.get("foodNutrients", []) if n.get("value") is not None}
 
+        # USDA states its own unit per nutrient (copper is in mg), our keys end in _mg or _mcg.
+        to_mg = {"G": 1000.0, "MG": 1.0, "UG": 0.001}
         result = {
-            key: id_to_val[nid]
+            key: float(by_id[nid]["value"]) * to_mg.get(str(by_id[nid].get("unitName", "MG")).upper(), 1.0)
+                 * (1000 if "_mcg" in key else 1)
             for key, nid in _USDA_NUTRIENT_IDS.items()
-            if nid in id_to_val
+            if nid in by_id
         }
 
         _USDA_CACHE[cache_key] = result or None
@@ -737,14 +733,14 @@ def estimate_extended_nutrients(meal_plan: list[dict], api_key: str = "") -> dic
     days = max(1, len({m.get("Day", "Day 1") for m in meal_plan}))
 
     # Collect all raw ingredient strings across the full plan
-    all_ingredients: list[str] = []
+    all_ingredients: list[tuple[str, float]] = []   # (ingredient, servings of its recipe)
     for meal in meal_plan:
         raw = meal.get("ingredients", "")
         if raw:
             for part in str(raw).split(","):
                 s = part.strip()
                 if s:
-                    all_ingredients.append(s)
+                    all_ingredients.append((s, _servings(meal)))
 
     if not all_ingredients:
         return {}
@@ -752,8 +748,9 @@ def estimate_extended_nutrients(meal_plan: list[dict], api_key: str = "") -> dic
     totals: dict[str, float] = {k: 0.0 for k in _USDA_NUTRIENT_IDS}
     unmatched_foods: list[str] = []
 
-    for ing_str in all_ingredients:
+    for ing_str, servings in all_ingredients:
         food_name, portion_g = _parse_ingredient(ing_str)
+        portion_g /= servings
         nutrients_per_100g = _usda_lookup(food_name)
 
         if nutrients_per_100g:

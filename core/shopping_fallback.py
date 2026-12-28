@@ -12,7 +12,7 @@ import re
 from fractions import Fraction
 from typing import List, Tuple
 
-from core.shopping_caps import get_pack_cap
+from core.shopping_caps import cap_packs
 
 # ── Unit dictionary (mirrors Pass-1 prompt conversions) ──────────────────────
 # value = (grams_or_ml, unit)
@@ -33,6 +33,7 @@ _UNITS = {
     "kg": 1000, "g": 1, "gram": 1, "grams": 1,
     "l": 1000, "ml": 1, "millilitre": 1, "millilitres": 1,
     "liter": 1000, "liters": 1000, "litre": 1000, "litres": 1000,
+    "can": 400, "cans": 400, "pinch": 1, "spray": 1,
 }
 
 # Items that are "naturally counted"
@@ -52,18 +53,36 @@ _UNIT_WEIGHTS = {
     "onion": 150, "carrot": 80, "clove": 5, "egg": 50, "tomato": 120,
     "potato": 200, "apple": 180, "lemon": 100, "lime": 70, "banana": 120,
     "pepper": 160, "bell pepper": 160, "garlic clove": 5, "slice": 30,
+    "garlic": 50,
 }
+
+
+def _unit_weight(name: str) -> float:
+    """Grams of one piece, from the longest matching name. 100 g when unknown."""
+    hits = [k for k in _UNIT_WEIGHTS if re.search(rf"\b{k}(?:s|es)?\b", name)]
+    return _UNIT_WEIGHTS[max(hits, key=len)] if hits else 100
+
+
+def _to_unit(value: float, unit: str, target: str, name: str) -> float:
+    """Convert between pieces and weight. Grams and millilitres count 1:1, as in the LLM prompt."""
+    if unit == target or not unit or not target:
+        return value
+    if unit == "unit":
+        return value * _unit_weight(name)
+    if target == "unit":
+        return value / _unit_weight(name)
+    return value
 
 # Pantry items below these thresholds get dropped (pantry-staple heuristic).
 _NEGLIGIBLE = [("salt", 5, "g"), ("pepper", 2, "g"), ("vanilla", 5, "ml")]
 
-_QTY_RE = re.compile(r"^\s*-?\s*([\d./\s]+)?\s*([a-zA-Z]+)?\s*(.*)$")
-_FRAC_RE = re.compile(r"(\d+)?\s*(\d+)\s*/\s*(\d+)")
+_QTY_RE = re.compile(r"^\s*([\d./\s-]+)?\s*([a-zA-Z]+)?\s*(.*)$")
+_FRAC_RE = re.compile(r"(?:(\d+)\s+)?(\d+)\s*/\s*([1-9]\d*)")
 
 
 def _parse_qty(num_str: str) -> float:
-    """Parse ``"1/2"``, ``"1 1/2"``, ``"2"`` etc → float."""
-    s = (num_str or "").strip()
+    """Parse ``"1/2"``, ``"1 1/2"``, ``"2"`` etc → float. A range (``"1 -2"``) counts as its upper end."""
+    s = ([p for p in (num_str or "").split("-") if p.strip()] or [""])[-1].strip()
     if not s:
         return 0.0
     m = _FRAC_RE.match(s)
@@ -79,6 +98,34 @@ def _parse_qty(num_str: str) -> float:
             return 0.0
 
 
+def raw_line(item: dict) -> str:
+    """One line for Pass 1, with the amount scaled to a single serving.
+
+    Recipes list amounts for all their servings, while the plan gives each
+    person one. ``Servings`` is optional; without it the amount stays as is.
+    """
+    text = " ".join(str(item.get(k) or "").strip() for k in ("Quantity", "Ingredient")).strip()
+    try:
+        servings = max(1.0, float(item.get("Servings") or 1))
+    except (TypeError, ValueError):
+        servings = 1.0
+    m = _QTY_RE.match(text)
+    amount = _parse_qty(m.group(1) or "") if m else 0.0
+    if servings > 1 and amount:
+        text = f"{round(amount / servings, 3):g} {text[m.end(1):].strip()}"
+    return f"- {text}" if text else ""
+
+
+def _singular(s: str) -> str:
+    if s.endswith(("ss", "us", "is", "molasses")):
+        return s
+    if s.endswith("ies") and len(s) > 4:
+        return s[:-3] + "y"
+    if s.endswith(("oes", "shes", "ches", "xes", "sses")):
+        return s[:-2]
+    return s[:-1] if s.endswith("s") else s
+
+
 def _canonical_name(raw: str) -> str:
     """Drop adjectives and normalise to lowercase singular-ish form."""
     s = raw.strip().lower()
@@ -89,14 +136,7 @@ def _canonical_name(raw: str) -> str:
     # Drop parentheticals, extra whitespace.
     s = re.sub(r"\([^)]*\)", "", s)
     s = re.sub(r"\s+", " ", s).strip(" ,.-")
-    # Crude plural → singular for the most common words.
-    if s.endswith("ies"):
-        s = s[:-3] + "y"
-    elif s.endswith("es") and not s.endswith("ses"):
-        s = s[:-2]
-    elif s.endswith("s") and not s.endswith("ss"):
-        s = s[:-1]
-    return s
+    return _singular(s)
 
 
 def _classify_unit(name: str, explicit_unit: str) -> str:
@@ -105,10 +145,13 @@ def _classify_unit(name: str, explicit_unit: str) -> str:
         return "g"
     if explicit_unit in {"ml", "l", "liter", "liters", "litre", "litres", "millilitre", "millilitres"}:
         return "ml"
-    if name in _COUNT_ITEMS or any(n in name for n in _COUNT_ITEMS):
-        return "unit"
-    if any(h in name for h in _LIQUID_HINTS):
+    words = set(re.findall(r"[a-z]+", name))
+    if words & _LIQUID_HINTS:              # before the count items: "lemon juice" is poured
         return "ml"
+    if words & {"black", "white", "cayenne", "powder"} and words & {"pepper", "garlic", "onion", "powder"}:
+        return "g"                         # spices, not vegetables
+    if any(re.search(rf"\b{n}\b", name) for n in _COUNT_ITEMS):
+        return "unit"
     return "g"
 
 
@@ -183,10 +226,10 @@ def rule_based_consolidate(raw_lines: List[str]) -> List[dict]:
 
         if name in buckets:
             prev_val, prev_unit = buckets[name]
-            if prev_unit != target_unit:
-                # Keep the first unit; coarse — just skip the conflicting one.
-                continue
-            buckets[name] = (prev_val + value, prev_unit)
+            if prev_unit == "unit" and target_unit != "unit":
+                # "2 onions" + "500 g onions": weigh the pieces and add up in grams.
+                prev_val, prev_unit = _to_unit(prev_val, "unit", target_unit, name), target_unit
+            buckets[name] = (prev_val + _to_unit(value, target_unit, prev_unit, name), prev_unit)
         else:
             buckets[name] = (value, target_unit)
 
@@ -200,23 +243,20 @@ def rule_based_consolidate(raw_lines: List[str]) -> List[dict]:
                 break
         if negligible:
             continue
-        # Round to sensible precision.
-        if unit == "unit":
-            val = int(round(val))
-        else:
-            val = int(round(val))
+        # Keep decimals: a serving can need a quarter of an egg. Packs are rounded up later.
+        val = round(val, 2)
         out.append({"name": name, "total": float(val), "unit": unit})
     return out
 
 
 # ── Pass 3 fallback ──────────────────────────────────────────────────────────
 
-_CAND_SIZE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|kg|ml|l|ud)\b", re.IGNORECASE)
+_CAND_SIZE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(g|kg|ml|l|ud|unit)\b", re.IGNORECASE)
 
 
-def _extract_pack_size(candidate_name: str, ref_unit: str) -> Tuple[float, str]:
-    """Infer pack size from candidate name; fall back to ``ref_unit``."""
-    m = _CAND_SIZE_RE.search(candidate_name or "")
+def _extract_pack_size(candidate_name: str, ref_unit: str, pack: str = "") -> Tuple[float, str]:
+    """Pack size as Mercadona states it, else from the name, else from ``ref_unit``."""
+    m = _CAND_SIZE_RE.search(str(pack or "")) or _CAND_SIZE_RE.search(candidate_name or "")
     if m:
         val = float(m.group(1).replace(",", "."))
         u = m.group(2).lower()
@@ -224,15 +264,22 @@ def _extract_pack_size(candidate_name: str, ref_unit: str) -> Tuple[float, str]:
             return val * 1000.0, "g"
         if u == "l":
             return val * 1000.0, "ml"
-        if u == "ud":
+        if u in ("ud", "unit"):
             return val, "unit"
         return val, u
     ru = (ref_unit or "").lower().strip()
+    if ru in ("100 g", "100 ml"):
+        return 100.0, ru.split()[1]
     if ru == "kg":
         return 1000.0, "g"
     if ru == "l":
         return 1000.0, "ml"
     return 1.0, "unit"
+
+
+def _amount(needed: float, unit: str) -> str:
+    """Text for the "Qty Needed" column. Pieces round up, weights to the nearest gram."""
+    return f"{math.ceil(round(needed, 3)) if unit == 'unit' else max(1, round(needed))} {unit}"
 
 
 def rule_based_select(
@@ -253,7 +300,7 @@ def rule_based_select(
     if not candidates:
         return {
             "ingredient": name,
-            "total_needed": f"{int(needed)} {total_unit}",
+            "total_needed": _amount(needed, total_unit),
             "product_name": "Not found",
             "pack_size": "",
             "packs_needed": 0,
@@ -264,20 +311,19 @@ def rule_based_select(
             "match_reason": "No Mercadona match found in catalog",
         }
 
-    top = candidates[0]
-    top_score = float(top.get("_score", 0.0) or 0.0)
-    pack_val, pack_unit = _extract_pack_size(str(top.get("name", "")), str(top.get("unit", "")))
-    if pack_val <= 0:
-        pack_val = 1.0
-        pack_unit = total_unit or "unit"
+    def size_up(cand: dict) -> Tuple[int, float, str]:
+        """(packs needed, pack size, pack unit) if we buy this product."""
+        size, unit = _extract_pack_size(str(cand.get("name", "")), str(cand.get("unit", "")), cand.get("pack", ""))
+        size = size if size > 0 else 1.0
+        return max(1, math.ceil(round(_to_unit(needed, total_unit, unit, name) / size, 3))), size, unit
 
-    # Convert needed into pack_unit if possible; otherwise treat 1:1.
-    if total_unit != pack_unit and not (total_unit == "" or pack_unit == ""):
-        # If we're mixing solids and volumes, assume 1:1 (same as the LLM prompt).
-        pass
-
-    cap = get_pack_cap(name)
-    packs = min(cap, max(1, math.ceil(needed / pack_val))) if pack_val > 0 else 1
+    # Mercadona sells the same product in several sizes. Among equally good matches,
+    # take the one that costs least for the amount needed.
+    top_score = float(candidates[0].get("_score", 0.0) or 0.0)
+    same = [c for c in candidates if abs(float(c.get("_score", 0.0) or 0.0) - top_score) < 1e-6]
+    top = min(same, key=lambda c: size_up(c)[0] * float(c.get("price", 0) or 0))
+    packs, pack_val, pack_unit = size_up(top)
+    packs, cap_note = cap_packs(name, packs, people)
     unit_price = float(top.get("price", 0) or 0)
     total_price = round(packs * unit_price, 2)
 
@@ -289,12 +335,13 @@ def rule_based_select(
         reason = f"Closest Mercadona match for '{name}' — not an exact stock item."
     elif mq == "none":
         reason = f"No suitable Mercadona match for '{name}'."
+    reason = f"{reason} {cap_note}".strip()
 
     return {
         "ingredient": name,
-        "total_needed": f"{int(needed)} {total_unit}",
+        "total_needed": _amount(needed, total_unit),
         "product_name": str(top.get("name", "")),
-        "pack_size": f"{int(pack_val)} {pack_unit}",
+        "pack_size": f"{pack_val:g} {pack_unit}",
         "packs_needed": int(packs),
         "unit_price": float(unit_price),
         "total_price": float(total_price),

@@ -56,8 +56,8 @@ from core.llm_config import (
     SHOPPING_SEED,
     SHOPPING_TEMPERATURE,
 )
-from core.shopping_caps import get_pack_cap
-from core.shopping_fallback import rule_based_consolidate, rule_based_select
+from core.shopping_caps import cap_packs
+from core.shopping_fallback import raw_line, rule_based_consolidate, rule_based_select
 from core.shopping_guards import (
     check_coverage,
     check_unit_sanity,
@@ -428,7 +428,7 @@ def _build_pass3_prompt(batch: list[dict], people_count: int, feedback: dict | N
         f"This shopping list is for {people_count} person(s).\n"
         "For each ingredient, select the best matching product and calculate packs to buy.\n\n"
         "Rules:\n"
-        "1. Infer the pack size from the product name "
+        "1. Use the candidate's `pack` as the pack size. If it says 'see name', infer it from the product name "
         "(e.g. '450g' → 450 g, '1 L' → 1000 ml, '12 ud' → 12 units, '500 ml' → 500 ml).\n"
         "   If no size in the name, use ref_unit: 'kg'→1000 g, 'L'→1000 ml, 'unit'→1 unit.\n"
         "   IMPORTANT: Eggs are always sold in cartons. If ref_unit='unit' and the product is eggs, "
@@ -522,12 +522,7 @@ def _run_pass1(all_items: list, groq_client) -> tuple[list[dict], str]:
     on only part of a consolidation batch because cross-line deduplication is
     the point.
     """
-    raw_lines: list[str] = []
-    for it in all_items:
-        qty = str(it.get("Quantity", "")).strip()
-        name = str(it.get("Ingredient", "")).strip()
-        if name:
-            raw_lines.append(f"- {(qty + ' ') if qty else ''}{name}")
+    raw_lines = [line for line in map(raw_line, all_items) if line]
 
     prompt = _build_pass1_prompt(raw_lines)
     text, ok = _llm_call(
@@ -576,43 +571,46 @@ def _format_candidates(hits: pd.DataFrame) -> str:
         return "  (no Mercadona match found)"
     return "\n".join(
         f"  - {r['name']} | €{float(r.get('price', 0)):.2f} "
-        f"| ref_unit: {r.get('unit', '')} | URL: {r.get('url', '')}"
+        f"| pack: {r.get('pack') or 'see name'} | ref_unit: {r.get('unit', '')} | URL: {r.get('url', '')}"
         for _, r in hits.iterrows()
     )
 
 
-def _row_from_selected(sp: SelectedProduct) -> dict:
-    """Convert a validated SelectedProduct into the shopping-list DataFrame row shape."""
-    cap = get_pack_cap(sp.ingredient)
-    packs = min(cap, int(math.ceil(float(sp.packs_needed or 1))))
+def _make_row(fields: dict, people: int) -> dict:
+    """Build one shopping-list row. Count, cap and total always agree with each other."""
+    name = fields.get("ingredient", "")
+    quality, reason = fields.get("match_quality", "exact"), fields.get("match_reason", "")
+    packs = int(math.ceil(float(fields.get("packs_needed") or 0)))
+    product = fields.get("product_name", "")
+    if quality == "none" or not product or product.strip().lower() == "not found":
+        # Nothing suitable in the shop, so nothing to count, pay for or add to the basket.
+        fields = {**fields, "pack_size": "", "unit_price": 0, "url": ""}
+        product, quality, packs = "Not found", "none", 0
+    else:
+        packs, note = cap_packs(name, max(1, packs), people)
+        reason = f"{reason} {note}".strip()
+    unit_price = float(fields.get("unit_price") or 0)
     return {
-        "Ingredient": sp.ingredient,
-        "Qty Needed": sp.total_needed,
-        "SKU": sp.product_name,
-        "Pack Size": sp.pack_size,
+        "Ingredient": name,
+        "Qty Needed": fields.get("total_needed", ""),
+        "SKU": product,
+        "Pack Size": fields.get("pack_size", ""),
         "Count": packs,
-        "Unit Price": float(sp.unit_price),
-        "Total Price": float(sp.total_price),
-        "Link": sp.url,
-        "match_quality": sp.match_quality,
-        "match_reason": sp.match_reason,
+        "Unit Price": unit_price,
+        "Total Price": round(packs * unit_price, 2),
+        "Link": str(fields.get("url") or ""),
+        "match_quality": quality,
+        "match_reason": reason,
     }
 
 
-def _row_from_fallback(fb: dict) -> dict:
-    cap = get_pack_cap(fb.get("ingredient", ""))
-    return {
-        "Ingredient": fb.get("ingredient", ""),
-        "Qty Needed": fb.get("total_needed", ""),
-        "SKU": fb.get("product_name", ""),
-        "Pack Size": fb.get("pack_size", ""),
-        "Count": min(cap, int(fb.get("packs_needed", 0) or 0)),
-        "Unit Price": float(fb.get("unit_price", 0) or 0),
-        "Total Price": float(fb.get("total_price", 0) or 0),
-        "Link": str(fb.get("url", "") or ""),
-        "match_quality": fb.get("match_quality", "exact"),
-        "match_reason": fb.get("match_reason", ""),
-    }
+def _row_from_selected(sp: SelectedProduct, people: int = 1) -> dict:
+    """Convert a validated SelectedProduct into the shopping-list DataFrame row shape."""
+    return _make_row(sp.model_dump(), people)
+
+
+def _row_from_fallback(fb: dict, people: int = 1) -> dict:
+    return _make_row(fb, people)
 
 
 def _reconcile_match_quality(llm_tag: str, deterministic_tag: str, reason: str, ingredient_name: str) -> tuple[str, str]:
@@ -681,7 +679,7 @@ def _rows_from_parsed_batch(
         if not ok_guards:
             print(f"[shopping] Guards failed for '{sp.ingredient}': {reasons} -> fallback")
             fb = rule_based_select(cand_records, item["ingredient"], people_count)
-            row = _row_from_fallback(fb)
+            row = _row_from_fallback(fb, people_count)
             row["_source"] = "fallback"
             result.append((item["_orig_idx"], row))
             continue
@@ -691,7 +689,7 @@ def _rows_from_parsed_batch(
             sp.match_quality, det_tag, sp.match_reason, sp.ingredient,
         )
         sp_patched = sp.model_copy(update={"match_quality": final_tag, "match_reason": final_reason})
-        row = _row_from_selected(sp_patched)
+        row = _row_from_selected(sp_patched, people_count)
         row["_source"] = "llm"
         result.append((item["_orig_idx"], row))
 
@@ -701,7 +699,7 @@ def _rows_from_parsed_batch(
             continue
         print(f"[shopping] Pass 3 missed '{key}' -> fallback")
         fb = rule_based_select(item["candidates_df"].to_dict("records"), item["ingredient"], people_count)
-        row = _row_from_fallback(fb)
+        row = _row_from_fallback(fb, people_count)
         row["_source"] = "fallback"
         result.append((item["_orig_idx"], row))
 
@@ -735,7 +733,7 @@ def _run_pass3(
     for item in cand_ctx:
         if item.get("top_score", 0.0) >= _HIGH_CONF_THRESHOLD:
             fb = rule_based_select(item["candidates_df"].to_dict("records"), item["ingredient"], people_count)
-            row = _row_from_fallback(fb)
+            row = _row_from_fallback(fb, people_count)
             row["_source"] = "fast_path"
             indexed_rows.append((item["_orig_idx"], row))
             print(f"[shopping] Fast-path (score={item['top_score']:.2f}) for '{item['name']}'")
@@ -762,7 +760,7 @@ def _run_pass3(
                     print(f"[shopping] Pass 3 batch failed -> per-item fallback ({len(batch)} items)")
                     for it in batch:
                         fb = rule_based_select(it["candidates_df"].to_dict("records"), it["ingredient"], people_count)
-                        row = _row_from_fallback(fb)
+                        row = _row_from_fallback(fb, people_count)
                         row["_source"] = "fallback"
                         indexed_rows.append((it["_orig_idx"], row))
                 else:

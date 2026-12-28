@@ -12,7 +12,7 @@ from typing import Any
 import pandas as pd
 
 from core.shopping import _search_bilingual_scored
-from core.shopping_fallback import rule_based_consolidate, rule_based_select
+from core.shopping_fallback import raw_line, rule_based_consolidate, rule_based_select
 
 
 def baseline_pass1(raw_lines: list[str]) -> list[dict]:
@@ -33,12 +33,7 @@ def baseline_shopping_list(
     all_items: list[dict], people_count: int = 1
 ) -> pd.DataFrame:
     """Full baseline: rule Pass 1 → TF-IDF Pass 2 → rule Pass 3."""
-    raw_lines: list[str] = []
-    for it in all_items:
-        qty = str(it.get("Quantity", "")).strip()
-        name = str(it.get("Ingredient", "")).strip()
-        if name:
-            raw_lines.append(f"- {(qty + ' ') if qty else ''}{name}")
+    raw_lines = [line for line in map(raw_line, all_items) if line]
 
     consolidated = baseline_pass1(raw_lines)
     rows: list[dict] = []

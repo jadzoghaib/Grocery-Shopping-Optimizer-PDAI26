@@ -20,7 +20,12 @@ pip install -r requirements.txt
 python server.py
 ```
 
-Open **http://localhost:8000**. Add your Groq key in the **Settings** panel (gear icon) or set `GROQ_API_KEY` in your environment.
+Open **http://localhost:8000**. Add your Groq key in the **Settings** panel (gear icon) or set `GROQ_API_KEY` in your environment. A key set on the server is used by the server only and is never sent to the browser.
+
+```bash
+pip install pytest && pytest tests   # no key or network needed
+python -m core.data                  # refresh the Mercadona prices and pack sizes (a few minutes)
+```
 
 ---
 
